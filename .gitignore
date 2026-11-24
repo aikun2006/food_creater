@@ -24,3 +24,6 @@ tools/flash-executor/node_modules/
 .video_agent/
 *.mp4
 *.log
+
+# 冰箱照片原图（隐私红线：可能含人脸/门牌/小区名，大文件走 OBS/网盘）
+data/photos/
