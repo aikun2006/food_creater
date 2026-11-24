@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Environment / secrets
+.env
+
+# SQLite runtime data
+*.db
+*.sqlite
+*.sqlite3
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# AgentArts / Flash 本地凭据
+settings.json
+tools/flash-executor/settings.json
+tools/flash-executor/node_modules/
+
+# 会诊代理录屏与临时文件
+.video_agent/
+*.mp4
+*.log
