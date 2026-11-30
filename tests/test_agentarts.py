@@ -38,6 +38,31 @@ GOOD_BIZ = {
     "audit": {"status": "pass", "reason": "ok"},
 }
 
+# 新版五角色工作流：主持人平铺输出（含 events/risks），已与导出 JSON 对齐
+FLAT_BIZ = {
+    "status": "ready",
+    "title": "番茄炒蛋",
+    "duration_min": 12,
+    "servings": 2,
+    "used_items": [
+        {"id": "i1", "qty": 2, "unit": "个"},
+        {"id": "i2", "qty": 1, "unit": "个"},
+    ],
+    "steps": [
+        {"title": "备料", "detail": "鸡蛋打散，番茄切块。", "minutes": 3},
+    ],
+    "risks": [{"risk": "糊锅", "remedy": "油热后转小火，20秒内翻动"}],
+    "audit": {"status": "pass", "reason": "用量在库存内。"},
+    "events": [
+        {"round": 1, "agent": "证物官", "text": "核对了2项食材。"},
+        {"round": 2, "agent": "主厨", "text": "做番茄炒蛋。"},
+        {"round": 2, "agent": "军师", "text": "两步可以做完。"},
+        {"round": 3, "agent": "管家", "text": "用量在库存内。"},
+        {"round": 3, "agent": "红队", "text": "注意火候。"},
+    ],
+    "note": "零采购，常备调料不计。",
+}
+
 
 def fake_urlopen(payload, status=200, headers=None, redirect=False):
     raw = json.dumps(payload).encode("utf-8") if not isinstance(payload, (bytes, str)) or isinstance(payload, dict) else payload
@@ -237,6 +262,80 @@ class BusinessValidationTests(unittest.TestCase):
         verdict, _ = self.plan_with(GOOD_BIZ)
         self.assertEqual(verdict["purchase_count"], 0)
         self.assertIn("调味料", verdict["note"])
+
+
+class FiveRoleContractTests(unittest.TestCase):
+    """新版五角色工作流契约：主持人平铺输出 + query 入参 + events 透传。"""
+
+    def plan_with(self, payload):
+        with mock.patch(
+            "app.agentarts.urllib.request.urlopen",
+            return_value=fake_urlopen(payload),
+        ):
+            return make_planner().plan(USABLE)
+
+    def test_flat_moderator_shape_ready(self):
+        verdict, events = self.plan_with({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(verdict["title"], "番茄炒蛋")
+        self.assertEqual(verdict["duration_min"], 12)
+        self.assertEqual([e["agent"] for e in events], ["证物官", "主厨", "军师", "管家", "红队"])
+        for e in events:
+            self.assertEqual(e["type"], "agent_speak")
+        self.assertEqual(verdict["risks"][0]["risk"], "糊锅")
+        self.assertIn("零采购", verdict["note"])
+
+    def test_response_content_wrapper(self):
+        payload = {"outputs": {"response_content": json.dumps(FLAT_BIZ, ensure_ascii=False)}}
+        verdict, _ = self.plan_with(payload)
+        self.assertEqual(verdict["status"], "ready")
+
+    def test_flat_root_payload(self):
+        verdict, _ = self.plan_with(FLAT_BIZ)
+        self.assertEqual(verdict["status"], "ready")
+
+    def test_flat_overstock_rejected(self):
+        biz = json.loads(json.dumps(FLAT_BIZ))
+        biz["used_items"][0]["qty"] = 999
+        with self.assertRaises(AgentArtsError):
+            self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+
+    def test_flat_audit_reject_gives_insufficient(self):
+        biz = json.loads(json.dumps(FLAT_BIZ))
+        biz["audit"] = {"status": "reject", "reason": "鸡蛋不够"}
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "insufficient")
+        self.assertEqual(verdict["used_items"], [])
+
+    def test_flat_insufficient(self):
+        biz = json.loads(json.dumps(FLAT_BIZ))
+        biz["status"] = "insufficient"
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "insufficient")
+
+    def test_query_input_included(self):
+        captured = {}
+
+        def handler(req, timeout, context):
+            captured["req"] = req
+            return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
+
+        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+            make_planner().plan(USABLE)
+        body = json.loads(captured["req"].data.decode("utf-8"))
+        self.assertIn("query", body["inputs"])
+        self.assertIn("鸡蛋", body["inputs"]["query"])
+        self.assertIn("id=i1", body["inputs"]["query"])
+
+    def test_bad_events_are_skipped(self):
+        biz = json.loads(json.dumps(FLAT_BIZ))
+        biz["events"] = [
+            {"round": 1, "agent": "证物官", "text": "ok"},
+            {"round": 2, "agent": "", "text": "空角色"},
+            {"round": 3, "agent": "主厨"},
+        ]
+        verdict, events = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual([e["agent"] for e in events], ["证物官"])
 
 
 if __name__ == "__main__":

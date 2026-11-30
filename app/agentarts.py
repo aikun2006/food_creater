@@ -3,10 +3,15 @@
 契约（已核实）：
 - POST {WORKFLOW_URL}（项目配置的完整 https URL），Bearer key，
   必填头 x-hw-agentarts-session-id（uuid hex）。
-- body JSON：{"inputs": {"case_json": "<JSON 字符串>"}}，
-  case_json 内仅带用户确认 usable 食材的 id/name/qty/unit 四字段。
+- body JSON：{"inputs": {"case_json": "<JSON 字符串>", "query": "<可读清单文本>"}}。
+  case_json 内仅带用户确认 usable 食材的 id/name/qty/unit 四字段；
+  query 供工作流各角色模板 {{query}} 使用（五角色工作流只读 query）。
 - 响应：HTTP 200；业务体为根 JSON，或 'output'/'result_json'/
-  'outputs.result_json' 包装（字符串 JSON 严格解码）。
+  'outputs.result_json'/'outputs.response_content' 等包装（字符串 JSON 严格解码）。
+- 业务体两种形态均支持：
+  ① 旧版 {"proposal": {...}, "audit": {...}}
+  ② 新版主持人平铺结构 {"status": "...", "title": "...", ..., "audit": {...},
+     "events": [{"round","agent","text"}], "risks": [{"risk","remedy"}]}
 
 安全：证书校验（默认验证）、25s 超时、响应体上限、不跟随重定向、
 无自动重试。密钥与上游原文不入日志/异常详情。
@@ -113,9 +118,20 @@ class AgentArtsPlanner:
             payload.append({"id": iid, "name": name, "qty": qty, "unit": unit})
         return json.dumps({"items": payload}, ensure_ascii=False)
 
-    def _post(self, case_json: str) -> dict:
+    @staticmethod
+    def _build_query_text(items: List[dict]) -> str:
+        """五角色工作流的模板都读 {{query}}，这里把清单转成可读文本。"""
+        lines = ["可用食材清单（编号 / 名称 / 数量 / 单位）："]
+        for it in items:
+            lines.append(
+                f"- id={it['id']} 名称={it['name']} 数量={it['qty']} 单位={it['unit']}"
+            )
+        return "\n".join(lines)
+
+    def _post(self, case_json: str, query_text: str) -> dict:
         body = json.dumps(
-            {"inputs": {"case_json": case_json}}, ensure_ascii=False
+            {"inputs": {"case_json": case_json, "query": query_text}},
+            ensure_ascii=False,
         ).encode("utf-8")
         req = urllib.request.Request(
             self._url,
@@ -168,31 +184,87 @@ class AgentArtsPlanner:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_business(c: Any) -> bool:
+        """旧版有 proposal；新版主持人平铺结构同时有 status 与 audit。"""
+        if not isinstance(c, dict):
+            return False
+        return "proposal" in c or ("status" in c and "audit" in c)
+
+    @staticmethod
     def _unwrap(data: dict) -> dict:
-        candidates = [
+        outputs = data.get("outputs") if isinstance(data.get("outputs"), dict) else {}
+        candidates: List[Any] = [
             data,
             data.get("output"),
             data.get("result_json"),
-            (data.get("outputs") or {}).get("result_json")
-            if isinstance(data.get("outputs"), dict)
-            else None,
+            data.get("response_content"),
+            data.get("data"),
+            data.get("result"),
+            outputs.get("result_json"),
+            outputs.get("response_content"),
+            outputs.get("output"),
         ]
+        # 兼容未知包装：再扫一遍根与 outputs 的每个值
+        candidates.extend(data.values())
+        if outputs:
+            candidates.extend(outputs.values())
         for c in candidates:
             if isinstance(c, dict):
-                if "proposal" in c:
+                if AgentArtsPlanner._is_business(c):
                     return c
             elif isinstance(c, str) and c.strip():
                 try:
                     inner = json.loads(c)
                 except ValueError:
                     continue
-                if isinstance(inner, dict) and "proposal" in inner:
+                if AgentArtsPlanner._is_business(inner):
                     return inner
         raise _err("未识别的响应体结构")
 
     @staticmethod
-    def _validate_business(biz: dict, stock: dict[tuple[str, str], dict]) -> Tuple[dict, str]:
-        proposal = biz.get("proposal")
+    def _collect_events(raw: Any) -> List[dict]:
+        """把主持人输出的 events 转成前端事件；非法项丢弃，不做猜测。"""
+        if not isinstance(raw, list):
+            return []
+        events: List[dict] = []
+        for ev in raw[:30]:
+            if not isinstance(ev, dict):
+                continue
+            agent = _nonempty_str(ev.get("agent"), 20)
+            text = _nonempty_str(ev.get("text"), 200)
+            if agent is None or text is None:
+                continue
+            rnd = ev.get("round")
+            rnum = rnd if isinstance(rnd, int) and not isinstance(rnd, bool) and 1 <= rnd <= 9 else 1
+            events.append({"type": "agent_speak", "round": rnum, "agent": agent, "text": text})
+        return events
+
+    @staticmethod
+    def _collect_risks(raw: Any) -> List[dict]:
+        """红队风险项（可选）：{risk, remedy}。"""
+        if not isinstance(raw, list):
+            return []
+        risks: List[dict] = []
+        for r in raw[:10]:
+            if not isinstance(r, dict):
+                continue
+            risk = _nonempty_str(r.get("risk"), 120)
+            if risk is None:
+                continue
+            remedy = (
+                _nonempty_str(r.get("remedy"), 200)
+                or _nonempty_str(r.get("fix"), 200)
+                or _nonempty_str(r.get("alternative"), 200)
+                or ""
+            )
+            risks.append({"risk": risk, "remedy": remedy})
+        return risks
+
+    @staticmethod
+    def _validate_business(biz: dict, stock: dict[tuple[str, str], dict]) -> Tuple[dict, str, List[dict]]:
+        # 兼容两种业务体：旧版 {"proposal": {...}, "audit": {...}} 与
+        # 新版主持人平铺结构（顶层 status/title/.../audit/events）。
+        proposal = biz.get("proposal") if isinstance(biz.get("proposal"), dict) else biz
         audit = biz.get("audit")
         if not isinstance(proposal, dict) or not isinstance(audit, dict):
             raise _err("缺少 proposal/audit 对象")
@@ -205,6 +277,8 @@ class AgentArtsPlanner:
         if status not in ALLOWED_STATUS:
             raise _err("proposal.status 非法")
 
+        events = AgentArtsPlanner._collect_events(biz.get("events"))
+
         if status == "insufficient":
             return {
                 "status": "insufficient",
@@ -215,7 +289,7 @@ class AgentArtsPlanner:
                 "used_items": [],
                 "steps": [],
                 "note": "云端判定当前食材不足，未假定缺失食材。" + NOTE_BASE,
-            }, reason or "云端判定食材不足"
+            }, reason or "云端判定食材不足", events
 
         # status == ready：audit 必须真实 pass
         if audit.get("status") != "pass":
@@ -229,7 +303,7 @@ class AgentArtsPlanner:
                 "used_items": [],
                 "steps": [],
                 "note": "云端审计未通过，不产出计划。" + NOTE_BASE,
-            }, reason or "云端审计未通过"
+            }, reason or "云端审计未通过", events
 
         title = _nonempty_str(proposal.get("title"), MAX_NAME_LEN)
         if title is None:
@@ -288,6 +362,8 @@ class AgentArtsPlanner:
                 raise _err("步骤字段非法")
             steps.append({"n": i + 1, "title": st, "detail": sd, "minutes": int(sm)})
 
+        note = _nonempty_str(proposal.get("note"), 200) or NOTE_BASE
+        risks = AgentArtsPlanner._collect_risks(biz.get("risks"))
         verdict = {
             "status": "ready",
             "title": title,
@@ -296,9 +372,11 @@ class AgentArtsPlanner:
             "purchase_count": 0,
             "used_items": used,
             "steps": steps,
-            "note": NOTE_BASE,
+            "note": note,
         }
-        return verdict, ""
+        if risks:
+            verdict["risks"] = risks
+        return verdict, "", events
 
     # ------------------------------------------------------------------
     # 对外入口
@@ -317,9 +395,13 @@ class AgentArtsPlanner:
                 "steps": [],
                 "note": "清单里没有确认可用的食材。换一组食材后再试。",
             }, []
-        data = self._post(self._build_case_json(usable))
+        data = self._post(self._build_case_json(usable), self._build_query_text(usable))
         stock = {(it["id"], it["unit"]): it for it in usable}
-        verdict, reason = self._validate_business(self._unwrap(data), stock)
+        verdict, reason, wf_events = self._validate_business(self._unwrap(data), stock)
+
+        # 工作流自带会诊记录（主持人 events）时优先使用，否则退回两条固定发言
+        if wf_events:
+            return verdict, wf_events
 
         chef = (
             f"按计划制作「{verdict['title']}」，用时约 {verdict['duration_min']} 分钟。"

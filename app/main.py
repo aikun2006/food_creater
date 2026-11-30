@@ -277,10 +277,11 @@ def plan_with_agentarts(planner, items: List[dict]):
         if type(e).__name__ == "AgentArtsError":
             raise
         raise RuntimeError(f"云端规划调用失败: {e}") from e
-    # 真 Agent 流仅保留主厨/管家发言
+    # 云端会诊记录：保留已知角色发言（五角色 + 主持人），过滤未登记来源
+    known_agents = ("证物官", "主厨", "军师", "管家", "红队", "主持人")
     events = [
         ev for ev in events
-        if ev.get("type") != "agent_speak" or ev.get("agent") in ("主厨", "管家")
+        if ev.get("type") != "agent_speak" or ev.get("agent") in known_agents
     ]
     return verdict, events
 
