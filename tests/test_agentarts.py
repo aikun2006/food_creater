@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import urllib.error
 from unittest import mock
 
 from app.agentarts import (
@@ -352,6 +353,47 @@ class FiveRoleContractTests(unittest.TestCase):
         payload = {"outputs": {"response_content": {"data": json.dumps(FLAT_BIZ, ensure_ascii=False)}}}
         verdict, _ = self.plan_with(payload)
         self.assertEqual(verdict["status"], "ready")
+
+    def test_sse_delta_chunks(self):
+        biz_text = json.dumps(FLAT_BIZ, ensure_ascii=False)
+        cuts = [biz_text[:50], biz_text[50:140], biz_text[140:]]
+        sse = "".join(
+            "data: " + json.dumps({"choices": [{"delta": {"content": p}}]}, ensure_ascii=False) + "\n\n"
+            for p in cuts
+        ) + "data: [DONE]\n\n"
+        with mock.patch(
+            "app.agentarts.urllib.request.urlopen",
+            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
+        ):
+            verdict, events = make_planner().plan(USABLE)
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(events), 5)
+
+    def test_sse_single_event_business(self):
+        sse = "event: message\ndata: " + json.dumps(FLAT_BIZ, ensure_ascii=False) + "\n\n"
+        with mock.patch(
+            "app.agentarts.urllib.request.urlopen",
+            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
+        ):
+            verdict, _ = make_planner().plan(USABLE)
+        self.assertEqual(verdict["status"], "ready")
+
+    def test_http_400_retries_without_query(self):
+        calls = []
+
+        def handler(req, timeout, context):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append(body)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(URL, 400, "invalid input", {}, None)
+            return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
+
+        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+            verdict, _ = make_planner().plan(USABLE)
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("query", calls[0]["inputs"])
+        self.assertNotIn("query", calls[1]["inputs"])
 
 
 if __name__ == "__main__":

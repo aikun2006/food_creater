@@ -129,29 +129,38 @@ class AgentArtsPlanner:
         return "\n".join(lines)
 
     def _post(self, case_json: str, query_text: str) -> dict:
-        body = json.dumps(
-            {"inputs": {"case_json": case_json, "query": query_text}},
-            ensure_ascii=False,
-        ).encode("utf-8")
+        try:
+            return self._request(case_json, query_text)
+        except AgentArtsError as exc:
+            # 平台若拒绝未声明的 query 入参（400/422），去掉后重试一次
+            msg = str(exc)
+            if query_text and ("HTTP 调用失败: 400" in msg or "HTTP 调用失败: 422" in msg):
+                return self._request(case_json, "")
+            raise
+
+    def _request(self, case_json: str, query_text: str) -> dict:
+        inputs: Dict[str, Any] = {"case_json": case_json}
+        if query_text:
+            inputs["query"] = query_text
+        body = json.dumps({"inputs": inputs}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self._url,
             data=body,
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "Accept": "application/json",
+                "Accept": "application/json, text/event-stream",
                 "Authorization": "Bearer " + self._api_key,
                 "x-hw-agentarts-session-id": uuid.uuid4().hex,
             },
         )
-        # 不跟随重定向
-        no_redirect = _NoRedirect()
         try:
             with urllib.request.urlopen(
                 req, timeout=TIMEOUT_SECONDS, context=None
             ) as resp:
                 if getattr(resp, "status", 200) != 200:
                     raise _err(f"云端返回非 200 状态: {resp.status}")
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
                 length = resp.headers.get("Content-Length")
                 if length and int(length) > MAX_BODY_BYTES:
                     raise _err("响应体超过上限")
@@ -171,17 +180,86 @@ class AgentArtsPlanner:
             raise
         except Exception as e:
             raise _err(f"调用失败: {type(e).__name__}") from None
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise _err("响应不是合法 JSON") from None
-        if not isinstance(data, dict):
-            raise _err("响应 JSON 根不是对象")
-        return data
+        return self._decode_response(raw.decode("utf-8", errors="replace"), ctype)
 
     # ------------------------------------------------------------------
     # 响应解包与业务校验
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _collect_text(obj: Any) -> str:
+        """从流式分块里收集文本：兼容 OpenAI 风格的 choices[].delta.content。"""
+        out: List[str] = []
+
+        def walk(o: Any) -> None:
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if k in ("content", "answer", "output", "text", "response", "result"):
+                        if isinstance(v, str):
+                            out.append(v)
+                        else:
+                            walk(v)
+                    elif isinstance(v, (dict, list)):
+                        walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+
+        walk(obj)
+        return "".join(out)
+
+    @staticmethod
+    def _parse_stream(text: str) -> dict:
+        """解析 SSE / JSONL 流式响应，返回可交给 _unwrap 的包装对象。"""
+        payloads: List[str] = []
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("data:"):
+                payload = s[5:].strip()
+                if payload and payload not in ("[DONE]", "null"):
+                    payloads.append(payload)
+            elif s.startswith("{"):
+                payloads.append(s)
+        if not payloads:
+            return {"_stream_text": text}
+        # 单个事件即完整业务体
+        for p in payloads:
+            try:
+                obj = json.loads(p)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and AgentArtsPlanner._is_business(obj):
+                return obj
+        # 文本分片拼接（增量流）
+        chunks: List[str] = []
+        for p in payloads:
+            try:
+                obj = json.loads(p)
+            except ValueError:
+                chunks.append(p)
+                continue
+            chunks.append(AgentArtsPlanner._collect_text(obj))
+        joined = "".join(chunks).strip()
+        return {"_stream_text": joined or text}
+
+    def _decode_response(self, text: str, ctype: str) -> dict:
+        head = text.lstrip()
+        if "text/event-stream" in ctype or head.startswith(("data:", "event:")):
+            return self._parse_stream(text)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            if head.startswith("{") and "\n" in text:
+                # 无 data: 前缀的 JSONL 逐行格式
+                return self._parse_stream(
+                    "\n".join("data: " + ln for ln in text.splitlines() if ln.strip())
+                )
+            raise _err("响应不是合法 JSON") from None
+        if not isinstance(data, dict):
+            raise _err("响应 JSON 根不是对象")
+        return data
 
     @staticmethod
     def _is_business(c: Any) -> bool:
