@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import logging
 import math
 import os
 import threading
@@ -293,6 +294,7 @@ def queue_sse(cid: str, events: List[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+logger = logging.getLogger("uvicorn.error")
 
 
 def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
@@ -359,12 +361,13 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
                 try:
                     verdict, events = plan_with_agentarts(planner, normalized)
                 except TimeoutError:
+                    logger.warning("agentarts 规划超时（25s）")
                     raise HTTPException(status_code=504, detail="云端规划超时，可稍后重试")
                 except Exception as e:
                     if isinstance(e, HTTPException):
                         raise
-                    if type(e).__name__ == "AgentArtsError":
-                        raise HTTPException(status_code=502, detail="云端规划暂不可用，可稍后重试")
+                    # 适配器异常信息已脱敏（不含密钥与上游原文），写服务端日志便于排查
+                    logger.warning("agentarts 规划失败 [%s]: %s", type(e).__name__, e)
                     raise HTTPException(status_code=502, detail="云端规划暂不可用，可稍后重试")
             else:
                 verdict, events = build_verdict(normalized)

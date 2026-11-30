@@ -337,6 +337,22 @@ class FiveRoleContractTests(unittest.TestCase):
         verdict, events = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
         self.assertEqual([e["agent"] for e in events], ["证物官"])
 
+    def test_fenced_json_output(self):
+        fenced = "```json\n" + json.dumps(FLAT_BIZ, ensure_ascii=False) + "\n```"
+        verdict, events = self.plan_with({"output": fenced})
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(events), 5)
+
+    def test_text_wrapped_json_output(self):
+        wrapped = "好的，会诊结果如下：\n" + json.dumps(FLAT_BIZ, ensure_ascii=False) + "\n请查收。"
+        verdict, _ = self.plan_with({"output": wrapped})
+        self.assertEqual(verdict["status"], "ready")
+
+    def test_deep_nested_wrapper(self):
+        payload = {"outputs": {"response_content": {"data": json.dumps(FLAT_BIZ, ensure_ascii=False)}}}
+        verdict, _ = self.plan_with(payload)
+        self.assertEqual(verdict["status"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

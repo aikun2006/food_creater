@@ -191,34 +191,72 @@ class AgentArtsPlanner:
         return "proposal" in c or ("status" in c and "audit" in c)
 
     @staticmethod
+    def _extract_json(text: str) -> Optional[dict]:
+        """从模型输出里提取 JSON 对象：兼容 ```json 围栏与前后夹杂说明文字。"""
+        s = text.strip()
+        if s.startswith("```"):
+            s = "\n".join(
+                ln for ln in s.splitlines() if not ln.strip().startswith("```")
+            ).strip()
+        try:
+            v = json.loads(s)
+            return v if isinstance(v, dict) else None
+        except ValueError:
+            pass
+        start = s.find("{")
+        if start < 0:
+            return None
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(s)):
+            ch = s[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            v = json.loads(s[start : i + 1])
+                            return v if isinstance(v, dict) else None
+                        except ValueError:
+                            return None
+        return None
+
+    @staticmethod
     def _unwrap(data: dict) -> dict:
-        outputs = data.get("outputs") if isinstance(data.get("outputs"), dict) else {}
-        candidates: List[Any] = [
-            data,
-            data.get("output"),
-            data.get("result_json"),
-            data.get("response_content"),
-            data.get("data"),
-            data.get("result"),
-            outputs.get("result_json"),
-            outputs.get("response_content"),
-            outputs.get("output"),
-        ]
-        # 兼容未知包装：再扫一遍根与 outputs 的每个值
-        candidates.extend(data.values())
-        if outputs:
-            candidates.extend(outputs.values())
-        for c in candidates:
-            if isinstance(c, dict):
-                if AgentArtsPlanner._is_business(c):
-                    return c
-            elif isinstance(c, str) and c.strip():
-                try:
-                    inner = json.loads(c)
-                except ValueError:
-                    continue
+        # 广度优先遍历响应：根、output/result_json/response_content/outputs.* 等
+        # 任意层级的包装都能找到业务体（兼容未知包装与字符串嵌套）。
+        seen: set = set()
+        queue: List[Any] = [data]
+        while queue and len(seen) < 200:
+            cur = queue.pop(0)
+            if isinstance(cur, (dict, list, str)) and id(cur) in seen:
+                continue
+            if isinstance(cur, (dict, list, str)):
+                seen.add(id(cur))
+            if isinstance(cur, dict):
+                if AgentArtsPlanner._is_business(cur):
+                    return cur
+                queue.extend(cur.values())
+            elif isinstance(cur, list):
+                queue.extend(cur)
+            elif isinstance(cur, str) and cur.strip() and len(cur) <= 200_000:
+                inner = AgentArtsPlanner._extract_json(cur)
                 if AgentArtsPlanner._is_business(inner):
                     return inner
+                if isinstance(inner, dict):
+                    queue.append(inner)
         raise _err("未识别的响应体结构")
 
     @staticmethod

@@ -19,6 +19,27 @@ $env:MEAL_PLAN_PROVIDER = "demo"
 
 开发前端时可以另开终端运行 `pnpm.cmd --dir frontend run dev`，打开 Vite 输出的地址。接口默认代理到本机 8765 端口。
 
+## 试运行（一条命令）
+
+两个脚本覆盖两种模式，首次运行会自动构建前端：
+
+```powershell
+# 本地演示模式（不需要云端账号，立刻可演示）
+powershell -ExecutionPolicy Bypass -File scripts\run-demo.ps1
+
+# 云端会诊模式（真实五角色工作流）
+# 先复制模板并填好调用地址与 API Key（agentarts.env.ps1 已被 .gitignore 排除）
+Copy-Item agentarts.env.example.ps1 agentarts.env.ps1
+powershell -ExecutionPolicy Bypass -File scripts\run-agentarts.ps1
+```
+
+联调云端前可先直连自检（不打开网页，直接打印工作流返回的结构）：
+
+```powershell
+. .\agentarts.env.ps1
+.\.venv\Scripts\python.exe scripts\smoke_test.py
+```
+
 ## 验证与资料
 
 ```powershell
