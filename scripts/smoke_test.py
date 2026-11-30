@@ -39,6 +39,7 @@ def main() -> int:
         return 1
 
     usable = [it for it in ITEMS if it["state"] == "usable"]
+    print(f"鉴权头: {planner._auth_header}（值已隐藏）")
     print("调用工作流……（单次最长约 25 秒）")
 
     if debug:

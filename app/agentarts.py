@@ -68,7 +68,13 @@ def _nonempty_str(v: Any, limit: int) -> Optional[str]:
 
 
 class AgentArtsPlanner:
-    def __init__(self, url: str, api_key: str):
+    def __init__(
+        self,
+        url: str,
+        api_key: str,
+        auth_header: str = "Authorization",
+        auth_prefix: Optional[str] = None,
+    ):
         from urllib.parse import urlsplit
 
         try:
@@ -93,12 +99,20 @@ class AgentArtsPlanner:
             raise _err("缺少有效的 AGENTARTS_API_KEY")
         self._url = url
         self._api_key = api_key
+        # 部署时入站认证的 Header 键名与值前缀：
+        # 默认 Authorization: Bearer <key>；若部署选了 API Key 并自定义键名，可用环境变量覆盖
+        self._auth_header = (auth_header or "Authorization").strip() or "Authorization"
+        if auth_prefix is None:
+            auth_prefix = "Bearer " if self._auth_header.lower() == "authorization" else ""
+        self._auth_prefix = auth_prefix
 
     @classmethod
     def from_env(cls) -> "AgentArtsPlanner":
         url = os.environ.get("AGENTARTS_WORKFLOW_URL", "").strip()
         key = os.environ.get("AGENTARTS_API_KEY", "").strip()
-        return cls(url, key)
+        header = os.environ.get("AGENTARTS_AUTH_HEADER", "").strip() or "Authorization"
+        prefix_env = os.environ.get("AGENTARTS_AUTH_PREFIX")
+        return cls(url, key, auth_header=header, auth_prefix=prefix_env)
 
     # ------------------------------------------------------------------
     # 请求构造
@@ -143,16 +157,17 @@ class AgentArtsPlanner:
         if query_text:
             inputs["query"] = query_text
         body = json.dumps({"inputs": inputs}, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "x-hw-agentarts-session-id": uuid.uuid4().hex,
+        }
+        headers[self._auth_header] = self._auth_prefix + self._api_key
         req = urllib.request.Request(
             self._url,
             data=body,
             method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": "Bearer " + self._api_key,
-                "x-hw-agentarts-session-id": uuid.uuid4().hex,
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(
@@ -169,6 +184,11 @@ class AgentArtsPlanner:
                     raise _err("响应体超过上限")
         except urllib.error.HTTPError as e:
             e.close()
+            if e.code == 401:
+                raise _err(
+                    "HTTP 调用失败: 401（鉴权失败：检查部署时的入站身份认证方式；"
+                    "IAM 认证不能用 API Key 调用，需重新部署选 API Key 认证）"
+                ) from None
             raise _err(f"HTTP 调用失败: {e.code}") from None
         except urllib.error.URLError as error:
             if isinstance(error.reason, TimeoutError):

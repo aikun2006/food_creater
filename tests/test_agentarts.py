@@ -117,6 +117,17 @@ class RequestTests(unittest.TestCase):
         for it in case_json["items"]:
             self.assertEqual(set(it), {"id", "name", "qty", "unit"})
 
+    def test_custom_auth_header(self):
+        captured = {}
+
+        def handler(req, timeout, context):
+            captured["req"] = req
+            return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
+
+        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+            AgentArtsPlanner(URL, KEY, auth_header="X-Api-Key", auth_prefix="").plan(USABLE)
+        self.assertEqual(captured["req"].get_header("X-api-key"), KEY)
+
     def test_verdict_structure(self):
         with mock.patch(
             "app.agentarts.urllib.request.urlopen",
