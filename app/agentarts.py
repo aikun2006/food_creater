@@ -28,8 +28,8 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
-TIMEOUT_SECONDS = 25
+MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB（流式响应约 0.5MB/次）
+TIMEOUT_SECONDS = 60
 MAX_NAME_LEN = 40
 MAX_STEP_TEXT = 200
 MAX_STEPS = 20
@@ -143,14 +143,7 @@ class AgentArtsPlanner:
         return "\n".join(lines)
 
     def _post(self, case_json: str, query_text: str) -> dict:
-        try:
-            return self._request(case_json, query_text)
-        except AgentArtsError as exc:
-            # 平台若拒绝未声明的 query 入参（400/422），去掉后重试一次
-            msg = str(exc)
-            if query_text and ("HTTP 调用失败: 400" in msg or "HTTP 调用失败: 422" in msg):
-                return self._request(case_json, "")
-            raise
+        return self._request(case_json, query_text)
 
     def _request(self, case_json: str, query_text: str) -> dict:
         inputs: Dict[str, Any] = {"case_json": case_json}
@@ -230,7 +223,11 @@ class AgentArtsPlanner:
 
     @staticmethod
     def _parse_stream(text: str) -> dict:
-        """解析 SSE / JSONL 流式响应，返回可交给 _unwrap 的包装对象。"""
+        """解析 SSE / JSONL 流式响应，返回可交给 _unwrap 的包装对象。
+
+        真实格式（已实测）：event=workflow_finished 的 data.outputs.responseContent
+        中携带主持人最终 JSON；失败时 event=error 携带 error_msg。
+        """
         payloads: List[str] = []
         for line in text.splitlines():
             s = line.strip()
@@ -244,15 +241,38 @@ class AgentArtsPlanner:
                 payloads.append(s)
         if not payloads:
             return {"_stream_text": text}
-        # 单个事件即完整业务体
+        error_msg: Optional[str] = None
         for p in payloads:
             try:
                 obj = json.loads(p)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and AgentArtsPlanner._is_business(obj):
+            if not isinstance(obj, dict):
+                continue
+            event = obj.get("event")
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            if event == "error":
+                msg = (
+                    _nonempty_str(data.get("error_msg"), 120)
+                    or _nonempty_str(data.get("message"), 120)
+                )
+                if msg and error_msg is None:
+                    error_msg = msg
+                continue
+            if event == "workflow_finished":
+                outs = data.get("outputs") if isinstance(data.get("outputs"), dict) else {}
+                rc = (
+                    outs.get("responseContent")
+                    or outs.get("result_json")
+                    or data.get("responseContent")
+                )
+                if isinstance(rc, dict):
+                    return rc
+                if isinstance(rc, str) and rc.strip():
+                    return {"_stream_text": rc}
+            if AgentArtsPlanner._is_business(obj):
                 return obj
-        # 文本分片拼接（增量流）
+        # 增量流：拼接各分块文本（已实测 message.data.text 为增量内容）
         chunks: List[str] = []
         for p in payloads:
             try:
@@ -262,7 +282,11 @@ class AgentArtsPlanner:
                 continue
             chunks.append(AgentArtsPlanner._collect_text(obj))
         joined = "".join(chunks).strip()
-        return {"_stream_text": joined or text}
+        if joined:
+            return {"_stream_text": joined}
+        if error_msg:
+            raise _err(f"工作流执行失败: {error_msg}")
+        return {"_stream_text": text}
 
     def _decode_response(self, text: str, ctype: str) -> dict:
         head = text.lstrip()
@@ -409,7 +433,7 @@ class AgentArtsPlanner:
         if audit.get("status") not in ALLOWED_AUDIT:
             raise _err("audit.status 非法")
 
-        status = proposal.get("status")
+        status = proposal.get("status") or biz.get("status")
         if status not in ALLOWED_STATUS:
             raise _err("proposal.status 非法")
 
@@ -499,7 +523,8 @@ class AgentArtsPlanner:
             steps.append({"n": i + 1, "title": st, "detail": sd, "minutes": int(sm)})
 
         note = _nonempty_str(proposal.get("note"), 200) or NOTE_BASE
-        risks = AgentArtsPlanner._collect_risks(biz.get("risks"))
+        # 已实测：risks 可能在外层，也可能在 proposal 内
+        risks = AgentArtsPlanner._collect_risks(biz.get("risks") or proposal.get("risks"))
         verdict = {
             "status": "ready",
             "title": title,

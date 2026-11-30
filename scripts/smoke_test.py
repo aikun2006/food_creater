@@ -40,7 +40,7 @@ def main() -> int:
 
     usable = [it for it in ITEMS if it["state"] == "usable"]
     print(f"鉴权头: {planner._auth_header}（值已隐藏）")
-    print("调用工作流……（单次最长约 25 秒）")
+    print("调用工作流……（单次最长约 60 秒）")
 
     if debug:
         # 只调一次：打印原始响应，验证包装结构，不重复消费模型额度

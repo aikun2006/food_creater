@@ -64,6 +64,32 @@ FLAT_BIZ = {
     "note": "零采购，常备调料不计。",
 }
 
+# 实测的真实返回（2026-11-30）：status 在外层、proposal 嵌套、risks 在 proposal 内
+REAL_BIZ = {
+    "status": "ready",
+    "proposal": {
+        "title": "番茄蛋炒饭",
+        "duration_min": 15,
+        "servings": 2,
+        "used_items": [
+            {"id": "i1", "qty": 3, "unit": "个"},
+            {"id": "i2", "qty": 2, "unit": "个"},
+        ],
+        "steps": [{"title": "备料", "detail": "番茄切小块。", "minutes": 3}],
+        "risks": [{"risk": "米饭结块", "remedy": "提前压散"}],
+        "note": "零采购，常备调料不计。",
+    },
+    "audit": {"status": "pass", "reason": "均在库存内"},
+    "events": [
+        {"round": 1, "agent": "证物官", "text": "核对库存。"},
+        {"round": 2, "agent": "营养师", "text": "建议少油少盐。"},
+        {"round": 3, "agent": "主厨", "text": "做番茄蛋炒饭。"},
+        {"round": 4, "agent": "管家", "text": "用量在库存内。"},
+        {"round": 5, "agent": "红队", "text": "注意米饭结块。"},
+    ],
+    "note": "最终采用红队修正版。",
+}
+
 
 def fake_urlopen(payload, status=200, headers=None, redirect=False):
     raw = json.dumps(payload).encode("utf-8") if not isinstance(payload, (bytes, str)) or isinstance(payload, dict) else payload
@@ -400,11 +426,50 @@ class FiveRoleContractTests(unittest.TestCase):
             return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
 
         with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
-            verdict, _ = make_planner().plan(USABLE)
+            with self.assertRaises(AgentArtsError):
+                make_planner().plan(USABLE)
+        self.assertEqual(len(calls), 1)
+
+    def test_real_runtime_structure(self):
+        verdict, events = self.plan_with({"output": json.dumps(REAL_BIZ, ensure_ascii=False)})
         self.assertEqual(verdict["status"], "ready")
-        self.assertEqual(len(calls), 2)
-        self.assertIn("query", calls[0]["inputs"])
-        self.assertNotIn("query", calls[1]["inputs"])
+        self.assertEqual(verdict["title"], "番茄蛋炒饭")
+        self.assertEqual(verdict["risks"][0]["risk"], "米饭结块")
+        self.assertEqual([e["agent"] for e in events], ["证物官", "营养师", "主厨", "管家", "红队"])
+
+    def test_workflow_finished_stream(self):
+        inner = json.dumps(REAL_BIZ, ensure_ascii=False)
+        finished = {
+            "event": "workflow_finished",
+            "data": {"status": {"code": 1}, "outputs": {"responseContent": inner}},
+            "createdTime": 123,
+        }
+        sse = (
+            "data: " + json.dumps({"event": "workflow_started", "data": {}}) + "\n\n"
+            + "data: " + json.dumps({"event": "message", "data": {"text": "", "reasoning_content": "思考"}}, ensure_ascii=False) + "\n\n"
+            + "data: " + json.dumps(finished, ensure_ascii=False) + "\n\n"
+            + "data: " + json.dumps({"event": "end"}) + "\n\n"
+        )
+        with mock.patch(
+            "app.agentarts.urllib.request.urlopen",
+            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
+        ):
+            verdict, events = make_planner().plan(USABLE)
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(events), 5)
+
+    def test_stream_error_event_surfaced(self):
+        sse = "data: " + json.dumps(
+            {"event": "error", "data": {"error_msg": "Start component: global variable(s) defined with no value assigned: ['case_json']"}},
+            ensure_ascii=False,
+        ) + "\n\n"
+        with mock.patch(
+            "app.agentarts.urllib.request.urlopen",
+            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
+        ):
+            with self.assertRaises(AgentArtsError) as cm:
+                make_planner().plan(USABLE)
+        self.assertIn("工作流执行失败", str(cm.exception))
 
 
 if __name__ == "__main__":
