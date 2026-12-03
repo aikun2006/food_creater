@@ -458,6 +458,14 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
+    def test_missing_status_defaults_to_ready(self):
+        biz = json.loads(json.dumps(REAL_BIZ))
+        del biz["status"]
+        biz["proposal"].pop("status", None)
+        verdict, events = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(events), 5)
+
     def test_stream_error_event_surfaced(self):
         sse = "data: " + json.dumps(
             {"event": "error", "data": {"error_msg": "Start component: global variable(s) defined with no value assigned: ['case_json']"}},

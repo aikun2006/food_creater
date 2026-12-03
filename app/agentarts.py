@@ -433,7 +433,9 @@ class AgentArtsPlanner:
         if audit.get("status") not in ALLOWED_AUDIT:
             raise _err("audit.status 非法")
 
-        status = proposal.get("status") or biz.get("status")
+        # 版本差异：新版本主持人可能省略 status（实测），此时按 ready 处理；
+        # 真正不足由 audit.status=reject 分支兜底。
+        status = proposal.get("status") or biz.get("status") or "ready"
         if status not in ALLOWED_STATUS:
             raise _err("proposal.status 非法")
 
