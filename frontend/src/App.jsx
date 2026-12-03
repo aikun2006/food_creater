@@ -63,6 +63,7 @@ export default function App() {
   const [error, setError] = useState(null);
   const [recoveredSteps, setRecoveredSteps] = useState([]);
   const [ticking, setTicking] = useState([]);
+  const [waited, setWaited] = useState(0);
   const closeRef = useRef(null);
   const logRef = useRef(null);
   const previewBlob = useRef(null);
@@ -100,6 +101,13 @@ export default function App() {
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [events]);
+
+  // 等待计时：云端会诊通常 35-60 秒，给用户可见的进度
+  useEffect(() => {
+    if (!loading) { setWaited(0); return undefined; }
+    const timer = setInterval(() => setWaited((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [loading]);
 
   const usableCount = useMemo(() => items.filter((i) => i.state === 'usable').length, [items]);
   const needReview = useMemo(() => items.some((i) => i.state === 'review'), [items]);
@@ -329,7 +337,7 @@ export default function App() {
                 {anyEmpty && <p className="muted small">请补齐名称、数量和单位。</p>}
                 {provider === 'agentarts' && <p className="muted small">只将确认可用的食材清单发给 AgentArts。</p>}
                 <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={confirm}>
-                  {loading ? '正在安排做法…' : '生成做饭计划'}
+                  {loading ? (waited > 0 ? `正在会诊…（已等待 ${waited} 秒，通常约 40 秒）` : '正在安排做法…') : '生成做饭计划'}
                 </button>
               </div>
             </>
@@ -372,6 +380,19 @@ export default function App() {
                   );
                 })}
               </ol>
+              {verdict.risks && verdict.risks.length > 0 && (
+                <>
+                  <h2>风险与补救</h2>
+                  <ul className="risks">
+                    {verdict.risks.map((r, i) => (
+                      <li key={i}>
+                        <strong>{r.risk}</strong>
+                        {r.remedy ? <> — {r.remedy}</> : null}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
               {verdict.note && <p className="muted small">{verdict.note}</p>}
             </div>
           )}

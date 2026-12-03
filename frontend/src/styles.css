@@ -153,6 +153,14 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 .step.done .step-title { color: var(--ink-soft); text-decoration: line-through; }
 .step-detail { margin: 4px 0 0; color: var(--ink-soft); font-size: 0.9rem; }
 
+/* 风险与补救（红队输出） */
+.risks { list-style: none; margin: 8px 0 12px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.risks li {
+  background: var(--brick-soft); border-left: 3px solid var(--brick);
+  padding: 8px 12px; border-radius: 6px; font-size: 0.9rem; line-height: 1.5;
+}
+.risks strong { color: var(--brick); }
+
 .reset { margin-top: 20px; }
 
 /* 右栏会诊 */
