@@ -28,3 +28,7 @@ tools/flash-executor/node_modules/
 
 # 冰箱照片原图（隐私红线：可能含人脸/门牌/小区名，大文件走 OBS/网盘）
 data/photos/
+
+# 临时调试产物
+q_*.json
+resp_*.txt
