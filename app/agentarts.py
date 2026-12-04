@@ -36,7 +36,7 @@ MAX_STEPS = 20
 MAX_USED_ITEMS = 50
 MINUTES_MIN, MINUTES_MAX = 1, 480
 SERVINGS_MIN, SERVINGS_MAX = 1, 20
-ALLOWED_STATUS = ("ready", "insufficient")
+ALLOWED_STATUS = ("ready", "insufficient", "needs_review")
 ALLOWED_AUDIT = ("pass", "reject")
 ALLOWED_UNITS_LIMIT = 40  # 单位字符串长度上限
 
@@ -406,6 +406,24 @@ class AgentArtsPlanner:
         return events
 
     @staticmethod
+    def _collect_issues(raw: Any) -> List[dict]:
+        """B 阶段结构化问题项：{code, item_ids, detail, rule_ids}。"""
+        if not isinstance(raw, list):
+            return []
+        issues: List[dict] = []
+        for it in raw[:20]:
+            if not isinstance(it, dict):
+                continue
+            code = _nonempty_str(it.get("code"), 40)
+            detail = _nonempty_str(it.get("detail"), 200)
+            if code is None and detail is None:
+                continue
+            item_ids = [i for i in (it.get("item_ids") or []) if isinstance(i, str)][:20]
+            rule_ids = [r for r in (it.get("rule_ids") or []) if isinstance(r, str)][:20]
+            issues.append({"code": code or "", "item_ids": item_ids, "detail": detail or "", "rule_ids": rule_ids})
+        return issues
+
+    @staticmethod
     def _collect_risks(raw: Any) -> List[dict]:
         """红队风险项（可选）：{risk, remedy}。"""
         if not isinstance(raw, list):
@@ -446,6 +464,22 @@ class AgentArtsPlanner:
             raise _err("proposal.status 非法")
 
         events = AgentArtsPlanner._collect_events(biz.get("events"))
+
+        if status == "needs_review":
+            issues = AgentArtsPlanner._collect_issues(proposal.get("issues") or biz.get("issues"))
+            reason_text = reason or "需要补充信息后才能出计划"
+            return {
+                "status": "insufficient",
+                "title": "需要补充信息",
+                "duration_min": None,
+                "servings": None,
+                "purchase_count": 0,
+                "used_items": [],
+                "steps": [],
+                "note": reason_text + NOTE_BASE,
+                "needs_review": True,
+                "issues": issues,
+            }, reason_text, events
 
         if status == "insufficient":
             return {

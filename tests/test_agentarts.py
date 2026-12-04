@@ -461,6 +461,21 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
+    def test_needs_review_maps_to_insufficient_with_issues(self):
+        biz = json.loads(json.dumps(REAL_BIZ))
+        biz["proposal"]["status"] = "needs_review"
+        biz["proposal"]["issues"] = [{
+            "code": "MISSING_SAFETY_FACT",
+            "item_ids": ["i1"],
+            "detail": "需要提供冷藏开始时间",
+            "rule_ids": ["SAFE-002"],
+        }]
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "insufficient")
+        self.assertTrue(verdict.get("needs_review"))
+        self.assertEqual(verdict["issues"][0]["code"], "MISSING_SAFETY_FACT")
+        self.assertIn("MISSING_SAFETY_FACT", json.dumps(verdict["issues"]))
+
     def test_missing_status_defaults_to_ready(self):
         biz = json.loads(json.dumps(REAL_BIZ))
         del biz["status"]
