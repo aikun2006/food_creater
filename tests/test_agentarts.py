@@ -364,6 +364,9 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertIn("query", body["inputs"])
         self.assertIn("鸡蛋", body["inputs"]["query"])
         self.assertIn("id=i1", body["inputs"]["query"])
+        # 新版工作流开始节点要求 image_refs 必须有值
+        self.assertIn("image_refs", body["inputs"])
+        self.assertEqual(body["inputs"]["image_refs"], "")
 
     def test_bad_events_are_skipped(self):
         biz = json.loads(json.dumps(FLAT_BIZ))

@@ -146,7 +146,9 @@ class AgentArtsPlanner:
         return self._request(case_json, query_text)
 
     def _request(self, case_json: str, query_text: str) -> dict:
-        inputs: Dict[str, Any] = {"case_json": case_json}
+        # 新版工作流开始节点新增必填全局变量 image_refs（图片引用），
+        # 网页当前不做图像识别，传空字符串即可满足校验；工作流未声明时多余字段会被忽略。
+        inputs: Dict[str, Any] = {"case_json": case_json, "image_refs": ""}
         if query_text:
             inputs["query"] = query_text
         body = json.dumps({"inputs": inputs}, ensure_ascii=False).encode("utf-8")

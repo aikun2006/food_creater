@@ -47,6 +47,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-agentarts.ps1
 pnpm.cmd --dir frontend run build
 ```
 
+- [AgentArts 升级包：角色提示词、知识库与开发方案](docs/agentarts-v2/README.md)
 - [项目交接说明](项目交接.md)
 - [AgentArts 主厨与管家工作流](参赛资料/AgentArts/主厨与管家工作流.md)
 - [参赛资料索引](参赛资料/索引.md)
