@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.agentarts import AgentArtsError, AgentArtsPlanner  # noqa: E402
+from app.agentarts import TIMEOUT_SECONDS, AgentArtsError, AgentArtsPlanner  # noqa: E402
 
 # 与网页「用示例试试」同一组数据；i4 弃用项用于验证不穿透
 ITEMS = [
@@ -40,7 +40,7 @@ def main() -> int:
 
     usable = [it for it in ITEMS if it["state"] == "usable"]
     print(f"鉴权头: {planner._auth_header}（值已隐藏）")
-    print("调用工作流……（单次最长约 60 秒）")
+    print(f"调用工作流……（单次最长约 {TIMEOUT_SECONDS} 秒）")
 
     if debug:
         # 只调一次：打印原始响应，验证包装结构，不重复消费模型额度
@@ -60,7 +60,7 @@ def main() -> int:
     try:
         verdict, events = planner.plan(ITEMS)
     except TimeoutError:
-        print("[超时] 工作流 25 秒内未返回。可重试；仍超时就在控制台用调试模式看哪一步慢。")
+        print(f"[超时] 工作流 {TIMEOUT_SECONDS} 秒内未返回。可重试；仍超时就在控制台用调试模式看哪一步慢。")
         return 2
     except AgentArtsError as exc:
         print(f"[调用失败] {exc}")

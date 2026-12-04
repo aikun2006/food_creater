@@ -29,7 +29,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB（流式响应约 0.5MB/次）
-TIMEOUT_SECONDS = 60
+TIMEOUT_SECONDS = 120
 MAX_NAME_LEN = 40
 MAX_STEP_TEXT = 200
 MAX_STEPS = 20
@@ -258,6 +258,10 @@ class AgentArtsPlanner:
                     _nonempty_str(data.get("error_msg"), 120)
                     or _nonempty_str(data.get("message"), 120)
                 )
+                if not msg:
+                    code = data.get("code")
+                    if isinstance(code, int):
+                        msg = f"错误码 {code}"
                 if msg and error_msg is None:
                     error_msg = msg
                 continue
