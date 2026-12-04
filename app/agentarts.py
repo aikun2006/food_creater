@@ -445,10 +445,60 @@ class AgentArtsPlanner:
         return risks
 
     @staticmethod
+    def _sanitize_dish(dish: Any, stock: dict[tuple[str, str], dict]) -> Optional[dict]:
+        """多菜候选：逐道清洗用料/步骤，剔除不在库存或超量的项，非法则丢弃该道。"""
+        if not isinstance(dish, dict):
+            return None
+        title = _nonempty_str(dish.get("title"), MAX_NAME_LEN)
+        if title is None:
+            return None
+        duration = _finite_number(dish.get("duration_min"))
+        servings = _finite_number(dish.get("servings"))
+        used: List[dict] = []
+        for u in (dish.get("used_items") or [])[:MAX_USED_ITEMS]:
+            if not isinstance(u, dict):
+                continue
+            iid = _nonempty_str(u.get("id"), 64)
+            unit = _nonempty_str(u.get("unit"), ALLOWED_UNITS_LIMIT)
+            qty = _finite_number(u.get("qty"))
+            if iid is None or unit is None or qty is None or qty <= 0:
+                continue
+            key = (iid, unit)
+            if key not in stock or qty > stock[key]["qty"]:
+                continue
+            used.append({"id": iid, "name": stock[key]["name"], "qty": qty, "unit": unit})
+        steps: List[dict] = []
+        for i, st in enumerate((dish.get("steps") or [])[:MAX_STEPS]):
+            if not isinstance(st, dict):
+                continue
+            t = _nonempty_str(st.get("title"), 60)
+            d = _nonempty_str(st.get("detail"), MAX_STEP_TEXT)
+            m = _finite_number(st.get("minutes"))
+            if t is None or d is None or m is None or not m.is_integer() or not (1 <= m <= MINUTES_MAX):
+                continue
+            steps.append({"n": i + 1, "title": t, "detail": d, "minutes": int(m)})
+        if not used or not steps:
+            return None
+        return {
+            "title": title,
+            "duration_min": int(duration) if duration and duration.is_integer() and MINUTES_MIN <= duration <= MINUTES_MAX else None,
+            "servings": int(servings) if servings and servings.is_integer() and SERVINGS_MIN <= servings <= SERVINGS_MAX else None,
+            "used_items": used,
+            "steps": steps,
+            "risks": AgentArtsPlanner._collect_risks(dish.get("risks")),
+        }
+
+    @staticmethod
     def _validate_business(biz: dict, stock: dict[tuple[str, str], dict]) -> Tuple[dict, str, List[dict]]:
         # 兼容两种业务体：旧版 {"proposal": {...}, "audit": {...}} 与
         # 新版主持人平铺结构（顶层 status/title/.../audit/events）。
-        proposal = biz.get("proposal") if isinstance(biz.get("proposal"), dict) else biz
+        dishes_raw = biz.get("dishes") if isinstance(biz.get("dishes"), list) else None
+        if isinstance(biz.get("proposal"), dict):
+            proposal = biz["proposal"]
+        elif dishes_raw:
+            proposal = dishes_raw[0]
+        else:
+            proposal = biz
         audit = biz.get("audit")
         if not isinstance(proposal, dict) or not isinstance(audit, dict):
             raise _err("缺少 proposal/audit 对象")
@@ -579,6 +629,12 @@ class AgentArtsPlanner:
         }
         if risks:
             verdict["risks"] = risks
+        if dishes_raw:
+            sanitized = [
+                d for d in (AgentArtsPlanner._sanitize_dish(x, stock) for x in dishes_raw[:5]) if d
+            ]
+            if sanitized:
+                verdict["dishes"] = sanitized
         return verdict, "", events
 
     # ------------------------------------------------------------------

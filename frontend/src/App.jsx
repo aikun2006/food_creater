@@ -380,6 +380,37 @@ export default function App() {
                   );
                 })}
               </ol>
+              {verdict.dishes && verdict.dishes.length > 1 && (
+                <>
+                  <h2>其他候选</h2>
+                  <div className="dish-cards">
+                    {verdict.dishes.slice(1).map((d, i) => (
+                      <article key={i} className="dish-card">
+                        <h3>{d.title}</h3>
+                        <p className="muted small">
+                          {d.duration_min != null && <>约 {d.duration_min} 分钟 · </>}
+                          {d.servings != null && <>约 {d.servings} 人份</>}
+                        </p>
+                        {d.used_items.length > 0 && (
+                          <ul className="used-items">
+                            {d.used_items.map((u) => (
+                              <li key={u.id}>{u.name} · {u.qty}{u.unit}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <ol className="steps">
+                          {d.steps.map((s) => (
+                            <li key={s.n} className="step">
+                              <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
+                              <p className="step-detail">{s.detail}</p>
+                            </li>
+                          ))}
+                        </ol>
+                      </article>
+                    ))}
+                  </div>
+                </>
+              )}
               {verdict.risks && verdict.risks.length > 0 && (
                 <>
                   <h2>风险与补救</h2>

@@ -161,6 +161,11 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 }
 .risks strong { color: var(--brick); }
 
+/* 多菜候选 */
+.dish-cards { display: flex; flex-direction: column; gap: 14px; margin-top: 8px; }
+.dish-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
+.dish-card h3 { margin: 0 0 4px; font-size: 1.05rem; }
+
 .reset { margin-top: 20px; }
 
 /* 右栏会诊 */

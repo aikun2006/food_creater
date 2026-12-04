@@ -461,6 +461,27 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
+    def test_multi_dish_output(self):
+        biz = {
+            "proposal": {"status": "ready", "title": "番茄蛋炒饭", "duration_min": 15, "servings": 2,
+                "used_items": [{"id": "i1", "qty": 2, "unit": "个"}, {"id": "i2", "qty": 1, "unit": "个"}],
+                "steps": [{"title": "备料", "detail": "切配。", "minutes": 3}]},
+            "audit": {"status": "pass", "reason": "ok"},
+            "events": [{"round": 1, "agent": "主厨", "text": "两个候选。"}],
+            "dishes": [
+                {"title": "番茄蛋炒饭", "duration_min": 15, "servings": 2,
+                 "used_items": [{"id": "i1", "qty": 2, "unit": "个"}],
+                 "steps": [{"title": "备料", "detail": "切配。", "minutes": 3}]},
+                {"title": "番茄炒蛋", "duration_min": 12, "servings": 2,
+                 "used_items": [{"id": "i2", "qty": 1, "unit": "个"}],
+                 "steps": [{"title": "合炒", "detail": "翻炒。", "minutes": 3}]},
+            ],
+        }
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(verdict["dishes"]), 2)
+        self.assertEqual(verdict["dishes"][1]["title"], "番茄炒蛋")
+
     def test_needs_review_maps_to_insufficient_with_issues(self):
         biz = json.loads(json.dumps(REAL_BIZ))
         biz["proposal"]["status"] = "needs_review"
