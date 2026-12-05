@@ -461,6 +461,12 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
+    def test_structured_error_object_surfaced(self):
+        payload = {"error": {"code": "INVALID_NODE_OUTPUT", "message": "会诊结果无法验证。"}}
+        with self.assertRaises(AgentArtsError) as cm:
+            self.plan_with({"output": json.dumps(payload, ensure_ascii=False)})
+        self.assertIn("会诊结果无法验证", str(cm.exception))
+
     def test_multi_dish_output(self):
         biz = {
             "proposal": {"status": "ready", "title": "番茄蛋炒饭", "duration_min": 15, "servings": 2,

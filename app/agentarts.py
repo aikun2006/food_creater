@@ -376,6 +376,12 @@ class AgentArtsPlanner:
             if isinstance(cur, dict):
                 if AgentArtsPlanner._is_business(cur):
                     return cur
+                # 平台/主持人返回结构化错误时直接上抛，避免误判为未识别
+                err_obj = cur.get("error")
+                if isinstance(err_obj, dict):
+                    emsg = _nonempty_str(err_obj.get("message"), 120) or _nonempty_str(err_obj.get("code"), 40)
+                    if emsg:
+                        raise _err(f"工作流返回错误: {emsg}")
                 queue.extend(cur.values())
             elif isinstance(cur, list):
                 queue.extend(cur)
