@@ -461,6 +461,23 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
+    def test_expiry_forwarded_when_present(self):
+        items = [dict(USABLE[0]), dict(USABLE[1])]
+        items[0]["expiry"] = "2026-12-10"
+        captured = {}
+
+        def handler(req, timeout, context):
+            captured["req"] = req
+            return fake_urlopen({"output": json.dumps(GOOD_BIZ, ensure_ascii=False)})
+
+        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+            make_planner().plan(items)
+        body = json.loads(captured["req"].data.decode("utf-8"))
+        case_json = json.loads(body["inputs"]["case_json"])
+        self.assertEqual(case_json["items"][0]["expiry"], "2026-12-10")
+        self.assertNotIn("expiry", case_json["items"][1])
+        self.assertIn("保质日期=2026-12-10", body["inputs"]["query"])
+
     def test_structured_error_object_surfaced(self):
         payload = {"error": {"code": "INVALID_NODE_OUTPUT", "message": "会诊结果无法验证。"}}
         with self.assertRaises(AgentArtsError) as cm:

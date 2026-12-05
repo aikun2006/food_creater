@@ -129,7 +129,11 @@ class AgentArtsPlanner:
             unit = _nonempty_str(it.get("unit"), ALLOWED_UNITS_LIMIT)
             if iid is None or name is None or qty is None or qty <= 0 or unit is None:
                 raise _err("usable 食材缺少合法的 id/name/qty/unit")
-            payload.append({"id": iid, "name": name, "qty": qty, "unit": unit})
+            item: Dict[str, Any] = {"id": iid, "name": name, "qty": qty, "unit": unit}
+            exp = _nonempty_str(it.get("expiry"), 32)
+            if exp:
+                item["expiry"] = exp
+            payload.append(item)
         return json.dumps({"items": payload}, ensure_ascii=False)
 
     @staticmethod
@@ -137,9 +141,10 @@ class AgentArtsPlanner:
         """五角色工作流的模板都读 {{query}}，这里把清单转成可读文本。"""
         lines = ["可用食材清单（编号 / 名称 / 数量 / 单位）："]
         for it in items:
-            lines.append(
-                f"- id={it['id']} 名称={it['name']} 数量={it['qty']} 单位={it['unit']}"
-            )
+            line = f"- id={it['id']} 名称={it['name']} 数量={it['qty']} 单位={it['unit']}"
+            if it.get("expiry"):
+                line += f" 保质日期={it['expiry']}"
+            lines.append(line)
         return "\n".join(lines)
 
     def _post(self, case_json: str, query_text: str) -> dict:
