@@ -67,6 +67,16 @@
 POST /cases                          建案（multipart photo 可选；photo 模式仅本机预览，不识别）
 GET  /cases/{cid}                    查案（恢复场景）
 POST /cases/{cid}/confirm            确认食材清单 → 触发规划 → 产生 events + verdict
+POST /cases/{cid}/reconfirm          同案重算：已确认案例补录/修订后重新规划
 POST /cases/{cid}/steps/{n}          勾选第 n 步完成（只记 done，不撤销）
-GET  /health                         健康检查，返回当前 provider 模式
+GET  /health                         健康检查，返回当前 provider 模式与 evidence 状态
 ```
+
+### 同案重算（reconfirm）
+
+- 请求体：`{"items": [...], "base_version": <int>}`。`base_version` 是本次编辑所基于的库存版本（`GET /cases` 返回的 `version`）。
+- 仅允许已确认案例（`planned`/`insufficient`）；`review` 案例返回 409 走 `confirm`。
+- `base_version` 与当前版本不一致时返回 409（库存版本已变化），前端提示刷新后基于最新清单重算——防止旧快照提交覆盖新结果。
+- 重算成功：`completed_steps` 清空（旧步骤进度不迁移到新菜谱），`version` +1，响应为完整案例快照。
+- 云端失败（502/504）：原结果保留，可重试。
+- 案例快照新增 `version` 字段（建案 v1，每次确认/重算成功 +1）。
