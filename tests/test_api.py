@@ -173,6 +173,78 @@ class DemoApiTests(unittest.TestCase):
     def test_confirm_unknown_case_404(self):
         self.assertEqual(self.confirm("nope", FULL).status_code, 404)
 
+    # ---- 同案重算（reconfirm）----
+
+    def reconfirm(self, cid, items, base_version):
+        return self.client.post(
+            f"/cases/{cid}/reconfirm",
+            json={"items": items, "base_version": base_version},
+        )
+
+    def test_reconfirm_replans_and_bumps_version(self):
+        c = self.new_case()
+        self.confirm(c["id"], FULL)
+        v1 = self.client.get(f"/cases/{c['id']}").json()["version"]
+        self.assertEqual(v1, 2)  # 建案 v1，首次确认 → v2
+        # 补录后同案重算
+        more = FULL + [{"id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None}]
+        r = self.reconfirm(c["id"], more, base_version=v1)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "planned")
+        self.assertEqual(body["version"], v1 + 1)
+        self.assertEqual(len(body["items"]), 3)
+
+    def test_reconfirm_clears_completed_steps(self):
+        c = self.new_case()
+        self.confirm(c["id"], FULL)
+        v = self.client.get(f"/cases/{c['id']}").json()["version"]
+        self.client.post(f"/cases/{c['id']}/steps/1", json={})
+        self.assertEqual(self.client.get(f"/cases/{c['id']}").json()["completed_steps"], [1])
+        # 重算后旧步骤进度不迁移
+        r = self.reconfirm(c["id"], FULL, base_version=v)
+        self.assertEqual(r.json()["completed_steps"], [])
+
+    def test_reconfirm_stale_base_version_409(self):
+        """基于旧快照的提交被拒：防止覆盖期间产生的新结果。"""
+        c = self.new_case()
+        self.confirm(c["id"], FULL)
+        v = self.client.get(f"/cases/{c['id']}").json()["version"]
+        # 第一次重算成功 → 版本 +1
+        self.assertEqual(self.reconfirm(c["id"], FULL, base_version=v).status_code, 200)
+        # 再用旧 base_version 提交 → 409，且结果未被覆盖
+        r = self.reconfirm(c["id"], FULL, base_version=v)
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("版本", r.json()["detail"])
+        snap = self.client.get(f"/cases/{c['id']}").json()
+        self.assertEqual(snap["version"], v + 1)
+
+    def test_reconfirm_unconfirmed_case_409(self):
+        c = self.new_case()
+        r = self.reconfirm(c["id"], FULL, base_version=1)
+        self.assertEqual(r.status_code, 409)  # review 案例走 confirm
+
+    def test_reconfirm_unknown_case_404(self):
+        self.assertEqual(self.reconfirm("nope", FULL, base_version=1).status_code, 404)
+
+    def test_reconfirm_invalid_input_400(self):
+        c = self.new_case()
+        self.confirm(c["id"], FULL)
+        v = self.client.get(f"/cases/{c['id']}").json()["version"]
+        bad = [{"id": "x", "name": "蛋", "qty": 0, "unit": "个", "state": "usable"}]
+        self.assertEqual(self.reconfirm(c["id"], bad, base_version=v).status_code, 400)
+
+    def test_reconfirm_insufficient_keeps_reason(self):
+        c = self.new_case()
+        self.confirm(c["id"], FULL)
+        v = self.client.get(f"/cases/{c['id']}").json()["version"]
+        r = self.reconfirm(c["id"], SALT_ONLY, base_version=v)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "insufficient")
+        self.assertTrue(body["verdict"]["note"])
+        self.assertEqual(body["version"], v + 1)
+
     # ---- 刷新恢复：快照结构完整 ----
 
     def test_get_case_returns_saved_snapshot(self):

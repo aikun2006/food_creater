@@ -63,6 +63,18 @@ class ConfirmIn(BaseModel):
     items: List[ItemIn]
 
 
+class ReconfirmIn(BaseModel):
+    """同案重算：已确认案例补录/修订后重新规划。
+
+    base_version 是本次编辑所基于的库存版本（GET /cases 返回的 version）。
+    不匹配说明用户看的是旧快照（期间已有新结果），返回 409 让前端刷新，
+    避免「补录后提交 → 覆盖掉别人/稍后提交的新结果」的写覆盖。
+    """
+
+    items: List[ItemIn]
+    base_version: int = Field(ge=1)
+
+
 class StepIn(BaseModel):
     done_at: Optional[str] = None
     note: Optional[str] = None
@@ -83,6 +95,7 @@ def new_case(source: str, items_raw: List[dict], mode: str = MEAL_PLAN_PROVIDER)
         "status": "review",
         "source": source,
         "mode": mode,
+        "version": 1,  # 库存版本：每次确认/重算成功 +1，重算必须基于最新版
         "items": [dict(x) for x in items_raw],
         "events": [],
         "verdict": None,
@@ -466,11 +479,73 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
                 case["status"] = "insufficient" if verdict["status"] == "insufficient" else "planned"
                 case["verdict"] = verdict
                 case["events"] = events
+                case["version"] = case.get("version", 1) + 1  # 新结果 = 新版本
                 queue_sse(cid, events)
                 result = dict(case)
         finally:
             with STORE.lock:
                 STORE.in_flight.discard(cid)  # 始终取消 in-flight：失败释放可重试
+        return result
+
+    @app.post("/cases/{cid}/reconfirm")
+    def reconfirm(cid: str, payload: ReconfirmIn):
+        """同案重算：已确认案例补录/修订后重新规划。
+
+        与 confirm 的区别：
+        - 只允许已确认案例（planned/insufficient）；review 案例走 confirm。
+        - base_version 必须等于当前版本：防止基于旧快照的提交覆盖新结果。
+        - 重算成功后 completed_steps 清空（旧步骤对新菜谱无意义），版本 +1。
+        - 云端失败原结果保留，可再重试。
+        """
+        normalized = normalize_items(payload.items)
+
+        with STORE.lock:
+            case = STORE.cases.get(cid)
+            if case is None:
+                raise HTTPException(status_code=404, detail="案例不存在")
+            if case["status"] == "review":
+                raise HTTPException(status_code=409, detail="案例尚未确认，请先确认")
+            if case.get("verdict") is None:
+                raise HTTPException(status_code=409, detail="案例尚无结果，请先确认")
+            if case.get("version", 1) != payload.base_version:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"库存版本已变化（当前 v{case.get('version', 1)}），请刷新后基于最新清单重算",
+                )
+            if cid in STORE.in_flight:
+                raise HTTPException(status_code=409, detail="该案例正在重算中，请勿重复提交")
+            STORE.in_flight.add(cid)
+
+        try:
+            if provider == "agentarts":
+                try:
+                    verdict, events = plan_with_agentarts(planner, normalized)
+                except TimeoutError:
+                    logger.warning("agentarts 重算超时（%ss）", _agentarts_timeout())
+                    raise HTTPException(status_code=504, detail="云端重算超时，可稍后重试")
+                except Exception as e:
+                    if isinstance(e, HTTPException):
+                        raise
+                    logger.warning("agentarts 重算失败 [%s]: %s", type(e).__name__, e)
+                    raise HTTPException(status_code=502, detail="云端重算暂不可用，原结果已保留")
+            else:
+                verdict, events = build_verdict(normalized)
+
+            with STORE.lock:
+                case = STORE.cases.get(cid)
+                if case is None or case.get("version", 1) != payload.base_version:
+                    raise HTTPException(status_code=409, detail="案例状态已变化，请刷新后重试")
+                case["items"] = normalized
+                case["status"] = "insufficient" if verdict["status"] == "insufficient" else "planned"
+                case["verdict"] = verdict
+                case["events"] = events
+                case["completed_steps"] = []  # 新菜谱：旧步骤进度不迁移
+                case["version"] = payload.base_version + 1
+                queue_sse(cid, events)
+                result = dict(case)
+        finally:
+            with STORE.lock:
+                STORE.in_flight.discard(cid)
         return result
 
     @app.post("/cases/{cid}/steps/{n}")
