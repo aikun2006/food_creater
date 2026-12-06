@@ -77,6 +77,27 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(c["source"], "photo")
         self.assertEqual(c["items"], [])
 
+    def test_photo_case_carries_draft_metadata(self):
+        """photo 案例带 draft 元数据；未配置证物官时明确提示手填。"""
+        r = self.client.post(
+            "/cases",
+            files={"photo": ("a.jpg", io.BytesIO(b"\xff\xd8"), "image/jpeg")},
+        )
+        self.assertEqual(r.status_code, 200)
+        c = r.json()
+        self.assertIn("draft", c)
+        self.assertEqual(c["draft"]["status"], "unavailable")
+        self.assertTrue(c["draft"]["note"])  # 手填指引可见
+        self.assertEqual(c["draft"]["items"], [])
+        # 恢复快照同样带 draft
+        snap = self.client.get(f"/cases/{c['id']}").json()
+        self.assertIn("draft", snap)
+
+    def test_health_reports_evidence_state(self):
+        r = self.client.get("/health").json()
+        self.assertIn("evidence", r)  # configured | off
+        self.assertEqual(r["evidence"], "off")  # 测试环境未配置证物官
+
     def test_get_case_404(self):
         self.assertEqual(self.client.get("/cases/nope").status_code, 404)
 

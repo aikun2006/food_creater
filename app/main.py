@@ -24,6 +24,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.staticfiles import StaticFiles
 
+from .agentarts import AgentArtsError
+from .evidence import EvidenceError, EvidenceOfficer
+
 ALLOWED_PHOTO_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 
@@ -84,11 +87,74 @@ def new_case(source: str, items_raw: List[dict], mode: str = MEAL_PLAN_PROVIDER)
         "events": [],
         "verdict": None,
         "completed_steps": [],
+        "draft": None,  # 证物官识别草稿（photo 案例可能有）
     }
     with STORE.lock:
         STORE.cases[cid] = case
         STORE.sse_queues[cid] = []
     return case
+
+
+# ---------------------------------------------------------------------------
+# 证物官草稿：识别候选 → 待核对草稿行（全部 state=review，人工确认后才可用）
+# ---------------------------------------------------------------------------
+
+DRAFT_NOTE_MAX = 200
+
+
+def _draft_row_from_candidate(cand: dict, seq: int) -> dict:
+    """证物官候选 → 草稿行。名称/数量未知时给可编辑的占位，仍由用户补齐。"""
+    name = cand.get("name") or ""
+    qty = cand.get("qty")
+    unit = cand.get("unit") or ""
+    row = {
+        # 正式库存 ID 由后端分配（e<seq>）；candidate_ref 仅用于追踪识别来源
+        "id": f"e{seq}",
+        "name": name,
+        "qty": qty if isinstance(qty, (int, float)) and qty > 0 else 1,
+        "unit": unit,
+        "state": "review",
+        "expiry": None,
+        "candidate_ref": cand.get("candidate_ref"),
+        "clarity": cand.get("clarity"),
+        "screening": cand.get("screening"),
+        "visible_evidence": cand.get("visible_evidence") or "",
+        "basis": cand.get("basis") or "",
+        "alternatives": cand.get("alternatives") or [],
+        "questions": cand.get("questions") or [],
+        "label": cand.get("label") or {},
+    }
+    return row
+
+
+def _attach_draft(case: dict, photo_bytes: bytes, ctype: str) -> None:
+    """调证物官识别照片并把候选写入案例草稿。
+
+    识别失败不阻断建案：draft 标记识别不可用，用户仍可手填。
+    照片字节不落盘、不外传（当前部署形态：视觉工作流需要平台可访问的
+    URL；本机照片没有公网地址，真实联调时按部署环境提供短期授权引用，
+    未提供时走手填路径）。
+    """
+    draft_meta: Dict[str, Any] = {
+        "status": "unavailable",
+        "items": [],
+        "limitations": [],
+        "duplicates": [],
+        "note": "",
+    }
+    case["draft"] = draft_meta  # 先落元数据：任何分支都保证 draft 存在
+    officer: Optional[EvidenceOfficer] = None
+    try:
+        officer = EvidenceOfficer.from_env()
+    except (EvidenceError, AgentArtsError):
+        officer = None
+    if officer is None:
+        draft_meta["note"] = "证物官未配置，请照着照片手动添加食材。"
+        return
+    # 本机照片无公网 URL：当前版本不外传照片，识别入口留给联调环境。
+    # 若部署环境提供对象存储短期授权（OBS 预签名 URL 等），在此处上传
+    # 并把 URL 传给 officer.inspect()；实现见 docs/agentarts-v2/开发实施方案.md §4。
+    draft_meta["note"] = "当前部署未配置照片上传通道，请照着照片手动添加食材。"
 
 
 # ---------------------------------------------------------------------------
@@ -318,11 +384,24 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
     if provider not in ("demo", "agentarts"):
         raise RuntimeError("MEAL_PLAN_PROVIDER 仅支持 demo / agentarts")
 
+    # 证物官（可选）：配置 EVIDENCE_WORKFLOW_URL 时启用照片识别草稿；
+    # 未配置则照片仅本机预览 + 手填，行为与之前一致。
+    officer = None
+    if EvidenceOfficer.configured():
+        try:
+            officer = EvidenceOfficer.from_env()
+        except Exception as e:
+            raise RuntimeError("证物官配置不完整，无法启动：%s" % type(e).__name__)
+
     app = FastAPI(title="料理劫案现场 backend")
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "mode": provider}
+        return {
+            "status": "ok",
+            "mode": provider,
+            "evidence": "configured" if officer is not None else "off",
+        }
 
     @app.post("/cases")
     async def create_case(photo: Optional[UploadFile] = File(default=None)):
@@ -333,11 +412,11 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
             data = await photo.read(MAX_PHOTO_BYTES + 1)
             if len(data) > MAX_PHOTO_BYTES:
                 raise HTTPException(status_code=400, detail="照片不能超过 5 MB")
-            # 照片阶段仍在本地：不读取内容、不保存、不外传，仅生成一张空白待核对清单，
-            # 由用户根据照片逐行添加食材。
-            items_raw = []
-            # 案例本身记录实际规划 provider；确认时才按 mode 调用（云端时本地仍不做图像识别）
-            return new_case("photo", items_raw, mode=provider)
+            # photo 案例始终带 draft 元数据：配置了证物官时尝试识别候选，
+            # 未配置/失败时标记 unavailable 并提示手填（照片仅本机预览，不外传）。
+            case = new_case("photo", [], mode=provider)
+            _attach_draft(case, data, ctype)
+            return case
         return new_case("sample", SAMPLE_ITEMS, mode=provider)
 
     @app.get("/cases/{cid}")
