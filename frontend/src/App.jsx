@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createCase, getCase, confirmCase, updateStep, openEventStream, getHealth } from './api.js';
+import { createCase, getCase, confirmCase, reconfirmCase, updateStep, openEventStream, getHealth } from './api.js';
 
 const AGENT_LABEL = {
   证物官: '证物官',
@@ -83,6 +83,7 @@ export default function App() {
   const [error, setError] = useState(null);
   const [recoveredSteps, setRecoveredSteps] = useState([]);
   const [waited, setWaited] = useState(0);
+  const [editing, setEditing] = useState(false); // 已确认案例的同案编辑态
   const closeRef = useRef(null);
   const logRef = useRef(null);
   const previewBlob = useRef(null);
@@ -91,7 +92,7 @@ export default function App() {
     getHealth().then(setHealth).catch(() => setHealth(null));
   }, []);
 
-  // 统一应用案例快照：确认响应与 GET /cases 恢复共用同一份逻辑。
+  // 统一应用案例快照：确认/重算响应与 GET /cases 恢复共用同一份逻辑。
   // 一起载入裁决、发言、库存和完成步骤；不足/待核对/成案都写案例 URL。
   function applyCaseSnapshot(c) {
     setCaseData(c);
@@ -99,6 +100,7 @@ export default function App() {
     setEvents(c.events || []);
     setVerdict(c.verdict || null);
     setRecoveredSteps(c.completed_steps || []);
+    setEditing(false); // 新快照退出编辑态
     if (c.verdict && c.verdict.status === 'insufficient') {
       setMode('insufficient');
     } else if (c.verdict) {
@@ -249,6 +251,45 @@ export default function App() {
     }
   }
 
+  // 同案重算：基于当前版本提交修订清单；409 版本冲突提示刷新
+  async function reconfirm() {
+    if (!caseData) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const c = await reconfirmCase(caseData.id, items, caseData.version);
+      applyCaseSnapshot(c);
+      if (c.status !== 'insufficient') {
+        setEvents([]);
+        startStream(c);
+      }
+    } catch (e) {
+      if (e.status === 409) {
+        setError(`${e.message} 点击「重新载入」获取最新清单。`);
+      } else {
+        setError(`重算失败：${e.message}`);
+        // 技术错误保留原结果与编辑中的清单，供重试
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // 重新载入最新快照（版本冲突后使用）
+  async function reloadCase() {
+    if (!caseData) return;
+    setLoading(true);
+    try {
+      const c = await getCase(caseData.id);
+      applyCaseSnapshot(c);
+      setError(null);
+    } catch (e) {
+      setError(`重新载入失败：${e.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function reset() {
     if (closeRef.current) closeRef.current();
     closeRef.current = null;
@@ -337,7 +378,7 @@ export default function App() {
     );
   }
 
-  const inReview = mode === 'review';
+  const inReview = mode === 'review' || editing; // 编辑态复用核对表单（同案重算）
   const streamBadge = { connecting: '连接会诊中……', open: '会诊进行中', done: '会诊结束', lost: '连接中断', idle: '' }[streamState];
   const draft = caseData?.draft;
 
@@ -399,9 +440,19 @@ export default function App() {
                 {needReview && <p className="muted small">给每项食材选「可用」或「弃用」。</p>}
                 {anyEmpty && <p className="muted small">请补齐名称、数量和单位。</p>}
                 {provider === 'agentarts' && <p className="muted small">只将确认可用的食材清单发给 AgentArts。</p>}
-                <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={confirm}>
-                  {loading ? (waited > 0 ? `正在会诊…（已等待 ${waited} 秒，通常约 40 秒）` : '正在安排做法…') : '生成做饭计划'}
-                </button>
+                {editing ? (
+                  <>
+                    <p className="muted small">同案重算：旧步骤进度不会迁移到新菜谱。</p>
+                    <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={reconfirm}>
+                      {loading ? (waited > 0 ? `正在重新会诊…（已等待 ${waited} 秒）` : '正在重新安排做法…') : '重新会诊'}
+                    </button>
+                    <button type="button" className="btn-ghost" disabled={loading} onClick={reloadCase}>取消编辑</button>
+                  </>
+                ) : (
+                  <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={confirm}>
+                    {loading ? (waited > 0 ? `正在会诊…（已等待 ${waited} 秒，通常约 40 秒）` : '正在安排做法…') : '生成做饭计划'}
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -422,8 +473,11 @@ export default function App() {
                 </ul>
               )}
               {verdict.needs_review && (
-                <p className="muted small">补齐上述信息后，点「换一组食材」重新开案并带上补充事实。</p>
+                <p className="muted small">补齐上述信息后，点「编辑并重算」在同一案例里带上补充事实重新会诊。</p>
               )}
+              <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
+                编辑并重算
+              </button>
             </div>
           )}
 
@@ -502,6 +556,9 @@ export default function App() {
                 </>
               )}
               {verdict.note && <p className="muted small">{verdict.note}</p>}
+              <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
+                编辑并重算
+              </button>
             </div>
           )}
 

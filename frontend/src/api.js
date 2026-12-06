@@ -41,6 +41,14 @@ export function confirmCase(id, items) {
   });
 }
 
+export function reconfirmCase(id, items, baseVersion) {
+  return apiJson(`/cases/${encodeURIComponent(id)}/reconfirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, base_version: baseVersion })
+  });
+}
+
 export function updateStep(id, n, payload) {
   return apiJson(`/cases/${encodeURIComponent(id)}/steps/${n}`, {
     method: 'POST',
