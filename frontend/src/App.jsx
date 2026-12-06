@@ -15,12 +15,15 @@ function unitQty(item) {
 }
 
 function ItemForm({ item, onChange, onRemove, onStateChange }) {
+  // 证物官候选行：显示可见依据与待确认问题（识别只是线索，资格由人工确认决定）
+  const isCandidate = item.candidate_ref != null;
   return (
     <li className={`item-card ${item.state === 'discard' ? 'item-discard' : ''}`}>
       <div className="item-row">
         <div className="field field-name">
           <label htmlFor={`name-${item.id}`}>食材名称</label>
           <input id={`name-${item.id}`} value={item.name}
+            placeholder={isCandidate && !item.name ? '名称待确认' : ''}
             onChange={(e) => onChange(item.id, { name: e.target.value })} />
         </div>
         <div className="field field-qty">
@@ -39,8 +42,24 @@ function ItemForm({ item, onChange, onRemove, onStateChange }) {
             onChange={(e) => onChange(item.id, { expiry: e.target.value || null })} />
         </div>
       </div>
+      {isCandidate && (
+        <div className="candidate-meta">
+          {item.visible_evidence && <p className="muted small">可见依据：{item.visible_evidence}</p>}
+          {item.basis && <p className="muted small">计数依据：{item.basis}</p>}
+          {item.alternatives && item.alternatives.length > 0 && (
+            <p className="muted small">也可能是：{item.alternatives.join('、')}</p>
+          )}
+          {item.questions && item.questions.length > 0 && (
+            <ul className="candidate-questions">
+              {item.questions.map((q, i) => (
+                <li key={i}>{q.text}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       <div className="item-actions">
-        <div className="state-toggle" role="radiogroup" aria-label={`「${item.name}」的处置状态`}>
+        <div className="state-toggle" role="radiogroup" aria-label={`「${item.name || '未命名食材'}」的处置状态`}>
           <button type="button" className={item.state === 'usable' ? 'active' : ''} onClick={() => onStateChange(item.id, 'usable')}>可用</button>
           <button type="button" className={item.state === 'discard' ? 'active' : ''} onClick={() => onStateChange(item.id, 'discard')}>弃用</button>
         </div>
@@ -320,6 +339,7 @@ export default function App() {
 
   const inReview = mode === 'review';
   const streamBadge = { connecting: '连接会诊中……', open: '会诊进行中', done: '会诊结束', lost: '连接中断', idle: '' }[streamState];
+  const draft = caseData?.draft;
 
   // 待核对（needs_review）：显示关联食材与具体问题
   const issues = verdict?.issues || [];
@@ -344,7 +364,28 @@ export default function App() {
                   <img src={previewUrl} alt="食材照片预览" />
                 </figure>
               )}
-              {caseData?.source === 'photo' && <p className="muted">照着照片添加食材，再选可用或弃用。</p>}
+              {caseData?.source === 'photo' && !draft && <p className="muted">照着照片添加食材，再选可用或弃用。</p>}
+              {caseData?.source === 'photo' && draft && (
+                <div className="draft-note">
+                  {draft.status === 'ready_for_review' ? (
+                    <p className="muted">证物官识别到 {draft.items.length} 项候选，请逐项核对名称、数量和单位，再选可用或弃用。识别只是线索，以你确认为准。</p>
+                  ) : draft.status === 'no_evidence' ? (
+                    <p className="muted">证物官没有识别到可核对的食材。可以照着照片手动添加。</p>
+                  ) : (
+                    <p className="muted">{draft.note || '证物官暂不可用，请照着照片手动添加食材。'}</p>
+                  )}
+                  {draft.limitations && draft.limitations.length > 0 && (
+                    <p className="muted small">识别限制：{draft.limitations.join('；')}</p>
+                  )}
+                  {draft.duplicates && draft.duplicates.length > 0 && (
+                    <ul className="draft-duplicates">
+                      {draft.duplicates.map((d, i) => (
+                        <li key={i}>疑似重复：{d.candidate_refs.join('、')}{d.reason ? `（${d.reason}）` : ''}，请人工决定是否合并。</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               <ul className="item-list">
                 {items.map((item) => (
                   <ItemForm key={item.id} item={item} onChange={updateItem} onRemove={removeItem} onStateChange={setState} />
