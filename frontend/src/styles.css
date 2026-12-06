@@ -139,6 +139,12 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 
 .insufficient { margin-top: 18px; padding: 14px; border-radius: var(--radius); background: var(--brick-soft); }
 .insufficient h3 { margin: 0 0 6px; color: var(--brick); }
+.issues { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.issues li {
+  background: #fff; border-left: 3px solid var(--brick);
+  padding: 8px 12px; border-radius: 6px; font-size: 0.9rem; line-height: 1.5;
+}
+.issues strong { color: var(--brick); font-size: 0.8rem; letter-spacing: 0.02em; }
 
 /* 结论与剧本 */
 .verdict-plan { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }

@@ -2,12 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createCase, getCase, confirmCase, updateStep, openEventStream, getHealth } from './api.js';
 
 const AGENT_LABEL = {
-  planner: '食材侦探',
-  chef: '主厨顾问',
-  buyer: '采购员',
-  timekeeper: '计时员'
+  证物官: '证物官',
+  主厨: '主厨',
+  军师: '军师',
+  管家: '管家',
+  红队: '红队',
+  主持人: '主持人'
 };
-const AGENT_LIST = ['planner', 'chef', 'buyer', 'timekeeper'];
 
 function unitQty(item) {
   return `${item.qty}${item.unit}`;
@@ -62,7 +63,6 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [recoveredSteps, setRecoveredSteps] = useState([]);
-  const [ticking, setTicking] = useState([]);
   const [waited, setWaited] = useState(0);
   const closeRef = useRef(null);
   const logRef = useRef(null);
@@ -72,6 +72,26 @@ export default function App() {
     getHealth().then(setHealth).catch(() => setHealth(null));
   }, []);
 
+  // 统一应用案例快照：确认响应与 GET /cases 恢复共用同一份逻辑。
+  // 一起载入裁决、发言、库存和完成步骤；不足/待核对/成案都写案例 URL。
+  function applyCaseSnapshot(c) {
+    setCaseData(c);
+    setItems(c.items || []);
+    setEvents(c.events || []);
+    setVerdict(c.verdict || null);
+    setRecoveredSteps(c.completed_steps || []);
+    if (c.verdict && c.verdict.status === 'insufficient') {
+      setMode('insufficient');
+    } else if (c.verdict) {
+      setMode('planned');
+    } else {
+      setMode('review');
+    }
+    if (c.id) {
+      window.history.replaceState(null, '', `?case=${encodeURIComponent(c.id)}`);
+    }
+  }
+
   // 重进 ?case=<id> 恢复
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -79,13 +99,9 @@ export default function App() {
     if (!cid) return;
     setLoading(true);
     getCase(cid).then((c) => {
-      setCaseData(c);
-      setItems(c.items || []);
-      setEvents(c.events || []);
-      setVerdict(c.verdict);
-      setRecoveredSteps(c.completed_steps || []);
       setPreviewUrl(null);
-      setMode(c.status === 'review' ? 'review' : (c.verdict && c.verdict.status === 'insufficient' ? 'insufficient' : (c.verdict ? 'planned' : 'review')));
+      applyCaseSnapshot(c);
+      // 已确认但裁决缺失（历史数据）：用 SSE 回放补齐
       if (c.status === 'planned' && !c.verdict) {
         startStream(c);
       }
@@ -145,8 +161,7 @@ export default function App() {
       const c = await createCase(photo || null);
       setCaseData(c);
       setItems(c.items || []);
-      setMode(c.status === 'review' ? 'review' : (c.verdict ? (c.verdict.status === 'insufficient' ? 'insufficient' : 'planned') : 'review'));
-      if (c.status === 'planned' && !c.verdict) startStream(c);
+      setMode('review');
     } catch (e) {
       setError(`创建案例失败：${e.message}`);
       setMode('error');
@@ -157,22 +172,25 @@ export default function App() {
 
   function startStream(c) {
     setStreamState('connecting');
-    setTicking([]);
     if (closeRef.current) closeRef.current();
     closeRef.current = openEventStream({
       id: c.id,
       onOpen: () => setStreamState('open'),
-      onEvent: (s) => setEvents((prev) => {
-        // 重连/恢复场景 SSE 会重放全量发言，按事件标识（或 round+agent 兜底）去重
-        const keyOf = (e) => e.id != null ? `id:${e.id}` : `${e.round}:${e.agent}`;
-        const key = keyOf(s);
-        if (prev.some((e) => keyOf(e) === key)) return prev;
-        return [...prev, s];
-      }),
+      onEvent: (s) => {
+        // 迟到的旧案例回调直接丢弃，不污染当前案例
+        if (!caseData || caseData.id !== c.id) return;
+        setEvents((prev) => {
+          // 重连/恢复场景 SSE 会重放全量发言，按事件标识（或 round+agent 兜底）去重
+          const keyOf = (e) => e.id != null ? `id:${e.id}` : `${e.round}:${e.agent}`;
+          const key = keyOf(s);
+          if (prev.some((e) => keyOf(e) === key)) return prev;
+          return [...prev, s];
+        });
+      },
       onVerdict: (v) => {
+        if (!caseData || caseData.id !== c.id) return;
         setVerdict(v);
         setCaseData((prev) => (prev ? { ...prev, verdict: v } : prev));
-        setMode(v.status === 'insufficient' ? 'insufficient' : 'planned');
       },
       onError: () => setStreamState((prev) => (prev === 'done' ? prev : 'lost')),
       onDone: () => setStreamState('done')
@@ -185,20 +203,17 @@ export default function App() {
     setError(null);
     try {
       const c = await confirmCase(caseData.id, items);
-      setCaseData(c);
-      setItems(c.items || []);
-      if (c.status === 'insufficient') {
-        setMode('insufficient');
-        setVerdict(null);
-      } else {
-        setMode('planned');
-        // 快照与 SSE 会重放全量发言：流会带回完整 events，不预填同一数组，避免重复渲染
+      // 确认响应已含完整快照（items/verdict/events），直接应用；
+      // SSE 仅用于补充与回放，断流不影响结果可见。
+      applyCaseSnapshot(c);
+      if (c.status !== 'insufficient') {
+        // 快照与 SSE 会重放全量发言：流会带回完整 events，先清空避免重复渲染
         setEvents([]);
         startStream(c);
-        window.history.replaceState(null, '', `?case=${encodeURIComponent(c.id)}`);
       }
     } catch (e) {
       setError(`确认失败：${e.message}`);
+      // 技术错误时保留正在编辑的清单，供原案重试
     } finally {
       setLoading(false);
     }
@@ -306,6 +321,13 @@ export default function App() {
   const inReview = mode === 'review';
   const streamBadge = { connecting: '连接会诊中……', open: '会诊进行中', done: '会诊结束', lost: '连接中断', idle: '' }[streamState];
 
+  // 待核对（needs_review）：显示关联食材与具体问题
+  const issues = verdict?.issues || [];
+  const issueItemNames = useMemo(() => {
+    const byId = new Map(items.map((i) => [i.id, i.name]));
+    return (issue) => (issue.item_ids || []).map((id) => byId.get(id) || id).join('、');
+  }, [items]);
+
   return (
     <div className="shell">
       {header}
@@ -345,9 +367,23 @@ export default function App() {
 
           {verdict && verdict.status === 'insufficient' && (
             <div className="insufficient">
-              <h3>食材不足</h3>
+              <h3>{verdict.needs_review ? '需要补充信息' : '食材不足'}</h3>
               <p>{verdict.note || '现有食材拼不出一道菜。'}</p>
-                          </div>
+              {issues.length > 0 && (
+                <ul className="issues">
+                  {issues.map((issue, i) => (
+                    <li key={i}>
+                      <strong>{issue.code || '待核对'}</strong>
+                      {issueItemNames(issue) && <>（{issueItemNames(issue)}）</>}
+                      {issue.detail ? <> — {issue.detail}</> : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {verdict.needs_review && (
+                <p className="muted small">补齐上述信息后，点「换一组食材」重新开案并带上补充事实。</p>
+              )}
+            </div>
           )}
 
           {verdict && verdict.status === 'ready' && (
