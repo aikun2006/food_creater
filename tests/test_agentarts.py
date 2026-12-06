@@ -122,11 +122,12 @@ class RequestTests(unittest.TestCase):
     def test_headers_and_body_contract(self):
         captured = {}
 
-        def handler(req, timeout, context):
+        def handler(req, timeout=None):
             captured["req"] = req
             return fake_urlopen({"output": json.dumps(GOOD_BIZ, ensure_ascii=False)})
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = handler
             verdict, events = make_planner().plan(USABLE)
 
         req = captured["req"]
@@ -146,19 +147,18 @@ class RequestTests(unittest.TestCase):
     def test_custom_auth_header(self):
         captured = {}
 
-        def handler(req, timeout, context):
+        def handler(req, timeout=None):
             captured["req"] = req
             return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = handler
             AgentArtsPlanner(URL, KEY, auth_header="X-Api-Key", auth_prefix="").plan(USABLE)
         self.assertEqual(captured["req"].get_header("X-api-key"), KEY)
 
     def test_verdict_structure(self):
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen({"output": json.dumps(GOOD_BIZ)}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen({"output": json.dumps(GOOD_BIZ)})
             verdict, events = make_planner().plan(USABLE)
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(verdict["purchase_count"], 0)
@@ -170,10 +170,8 @@ class RequestTests(unittest.TestCase):
 
     def test_wrapped_result_json(self):
         wrapped = {"result_json": json.dumps(GOOD_BIZ)}
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(wrapped),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(wrapped)
             verdict, _ = make_planner().plan(USABLE)
         self.assertEqual(verdict["status"], "ready")
 
@@ -189,12 +187,53 @@ class SecurityTests(unittest.TestCase):
         h = _NoRedirect()
         self.assertIsNone(h.redirect_request(None, None, 302, "x", {}, "https://evil/"))
 
+    def test_real_opener_rejects_redirect_without_forwarding(self):
+        """集成：真实 opener 收到 302 时拒绝跟随，凭据不被转发到目标。
+
+        用本地 http.server 模拟 302 目标；opener 对 https URL 的请求
+        会在 TLS 握手前失败，因此直接验证 http_error_302 分支：
+        构造带 Location 的 302 响应交给 opener 的错误处理器。
+        """
+        from app.agentarts import AgentArtsPlanner as AP
+
+        # opener 已在 Planner 构造时装配 _NoRedirect
+        planner = AgentArtsPlanner(URL, KEY)
+        opener = planner._opener
+        self.assertIsNotNone(opener)
+        # 找到链中的 _NoRedirect 处理器
+        handlers = [h for h in opener.handlers if isinstance(h, _NoRedirect)]
+        self.assertTrue(handlers, "opener 未装配 _NoRedirect")
+
+        # 直接走 http_error_302 分支（不发网络请求）
+        import io as _io
+
+        class _Resp:
+            def __init__(self):
+                self.status = 302
+                self.headers = {"Location": "https://evil.example.com/steal"}
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        resp = _Resp()
+        req = urllib.request.Request(
+            URL,
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": "Bearer " + KEY},
+        )
+        with self.assertRaises(AgentArtsError) as cm:
+            handlers[0].http_error_302(req, resp, 302, "Found", resp.headers)
+        self.assertIn("重定向", str(cm.exception))
+        self.assertTrue(resp.closed, "302 响应体应被关闭")
+        # 凭据只存在于原请求，未生成任何指向 evil 的新请求
+        self.assertEqual(req.full_url, URL)
+
     def test_no_secret_or_upstream_leak_in_errors(self):
         bad = {"proposal": {"status": "ready", "title": "x" * 500}, "audit": {"status": "pass"}}
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(bad),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(bad)
             with self.assertRaises(AgentArtsError) as cm:
                 make_planner().plan(USABLE)
         msg = str(cm.exception)
@@ -205,12 +244,13 @@ class SecurityTests(unittest.TestCase):
     def test_http_error_no_body_leak(self):
         import urllib.error
 
-        def raiser(req, timeout, context):
+        def raiser(req, timeout=None):
             raise urllib.error.HTTPError(
                 URL, 403, "denied with secret-key-123 inside", {}, None
             )
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=raiser):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = raiser
             with self.assertRaises(AgentArtsError) as cm:
                 make_planner().plan(USABLE)
         msg = str(cm.exception)
@@ -220,10 +260,8 @@ class SecurityTests(unittest.TestCase):
 
 class BusinessValidationTests(unittest.TestCase):
     def plan_with(self, biz):
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen({"output": json.dumps(biz)}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen({"output": json.dumps(biz)})
             return make_planner().plan(USABLE)
 
     def test_insufficient_gives_empty_plan(self):
@@ -289,10 +327,8 @@ class BusinessValidationTests(unittest.TestCase):
             self.plan_with({"output": "not-json{{"})
 
     def test_non_object_root_rejected(self):
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen([1, 2]),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen([1, 2])
             with self.assertRaises(AgentArtsError):
                 make_planner().plan(USABLE)
 
@@ -306,10 +342,8 @@ class FiveRoleContractTests(unittest.TestCase):
     """新版五角色工作流契约：主持人平铺输出 + query 入参 + events 透传。"""
 
     def plan_with(self, payload):
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(payload),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(payload)
             return make_planner().plan(USABLE)
 
     def test_flat_moderator_shape_ready(self):
@@ -354,11 +388,12 @@ class FiveRoleContractTests(unittest.TestCase):
     def test_query_input_included(self):
         captured = {}
 
-        def handler(req, timeout, context):
+        def handler(req, timeout=None):
             captured["req"] = req
             return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = handler
             make_planner().plan(USABLE)
         body = json.loads(captured["req"].data.decode("utf-8"))
         self.assertIn("query", body["inputs"])
@@ -401,34 +436,32 @@ class FiveRoleContractTests(unittest.TestCase):
             "data: " + json.dumps({"choices": [{"delta": {"content": p}}]}, ensure_ascii=False) + "\n\n"
             for p in cuts
         ) + "data: [DONE]\n\n"
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(sse, headers={"Content-Type": "text/event-stream"})
             verdict, events = make_planner().plan(USABLE)
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
 
     def test_sse_single_event_business(self):
         sse = "event: message\ndata: " + json.dumps(FLAT_BIZ, ensure_ascii=False) + "\n\n"
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(sse, headers={"Content-Type": "text/event-stream"})
             verdict, _ = make_planner().plan(USABLE)
         self.assertEqual(verdict["status"], "ready")
 
-    def test_http_400_retries_without_query(self):
+    def test_http_400_fails_fast_without_retry(self):
+        """400 直接失败：适配器无自动重试（历史 400-去query-重试已移除）。"""
         calls = []
 
-        def handler(req, timeout, context):
+        def handler(req, timeout=None):
             body = json.loads(req.data.decode("utf-8"))
             calls.append(body)
             if len(calls) == 1:
                 raise urllib.error.HTTPError(URL, 400, "invalid input", {}, None)
             return fake_urlopen({"output": json.dumps(FLAT_BIZ, ensure_ascii=False)})
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = handler
             with self.assertRaises(AgentArtsError):
                 make_planner().plan(USABLE)
         self.assertEqual(len(calls), 1)
@@ -453,10 +486,8 @@ class FiveRoleContractTests(unittest.TestCase):
             + "data: " + json.dumps(finished, ensure_ascii=False) + "\n\n"
             + "data: " + json.dumps({"event": "end"}) + "\n\n"
         )
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(sse, headers={"Content-Type": "text/event-stream"})
             verdict, events = make_planner().plan(USABLE)
         self.assertEqual(verdict["status"], "ready")
         self.assertEqual(len(events), 5)
@@ -466,11 +497,12 @@ class FiveRoleContractTests(unittest.TestCase):
         items[0]["expiry"] = "2026-12-10"
         captured = {}
 
-        def handler(req, timeout, context):
+        def handler(req, timeout=None):
             captured["req"] = req
             return fake_urlopen({"output": json.dumps(GOOD_BIZ, ensure_ascii=False)})
 
-        with mock.patch("app.agentarts.urllib.request.urlopen", side_effect=handler):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.side_effect = handler
             make_planner().plan(items)
         body = json.loads(captured["req"].data.decode("utf-8"))
         case_json = json.loads(body["inputs"]["case_json"])
@@ -533,10 +565,8 @@ class FiveRoleContractTests(unittest.TestCase):
             {"event": "error", "data": {"error_msg": "Start component: global variable(s) defined with no value assigned: ['case_json']"}},
             ensure_ascii=False,
         ) + "\n\n"
-        with mock.patch(
-            "app.agentarts.urllib.request.urlopen",
-            return_value=fake_urlopen(sse, headers={"Content-Type": "text/event-stream"}),
-        ):
+        with mock.patch("app.agentarts.AgentArtsPlanner._opener") as opener:
+            opener.open.return_value = fake_urlopen(sse, headers={"Content-Type": "text/event-stream"})
             with self.assertRaises(AgentArtsError) as cm:
                 make_planner().plan(USABLE)
         self.assertIn("工作流执行失败", str(cm.exception))
