@@ -151,6 +151,13 @@ export default function App() {
   const usableCount = useMemo(() => items.filter((i) => i.state === 'usable').length, [items]);
   const needReview = useMemo(() => items.some((i) => i.state === 'review'), [items]);
   const anyEmpty = useMemo(() => items.some((i) => !i.name.trim() || !Number(i.qty) || Number(i.qty) <= 0 || !i.unit.trim()), [items]);
+  // Hooks 规则：所有 useMemo 必须在任何条件 return 之前调用（React #310）。
+  // issueItemNames 原先定义在 mode==='error' 的 return 之后，
+  // 分支切换时 hooks 数量变化导致整棵树卸载白屏。
+  const issueItemNames = useMemo(() => {
+    const byId = new Map(items.map((i) => [i.id, i.name]));
+    return (issue) => (issue.item_ids || []).map((id) => byId.get(id) || id).join('、');
+  }, [items]);
 
   function updateItem(id, patch) {
     setItems((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)));
@@ -386,10 +393,6 @@ export default function App() {
 
   // 待核对（needs_review）：显示关联食材与具体问题
   const issues = verdict?.issues || [];
-  const issueItemNames = useMemo(() => {
-    const byId = new Map(items.map((i) => [i.id, i.name]));
-    return (issue) => (issue.item_ids || []).map((id) => byId.get(id) || id).join('、');
-  }, [items]);
 
   return (
     <div className="shell">
