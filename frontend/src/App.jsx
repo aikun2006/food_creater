@@ -84,6 +84,7 @@ export default function App() {
   const [recoveredSteps, setRecoveredSteps] = useState([]);
   const [waited, setWaited] = useState(0);
   const [editing, setEditing] = useState(false); // 已确认案例的同案编辑态
+  const [selectedDish, setSelectedDish] = useState(null); // 择一：null=主菜（verdict 顶层）
   const closeRef = useRef(null);
   const logRef = useRef(null);
   const previewBlob = useRef(null);
@@ -101,6 +102,7 @@ export default function App() {
     setVerdict(c.verdict || null);
     setRecoveredSteps(c.completed_steps || []);
     setEditing(false); // 新快照退出编辑态
+    setSelectedDish(null); // 新快照回到主菜（推荐方案）
     if (c.verdict && c.verdict.status === 'insufficient') {
       setMode('insufficient');
     } else if (c.verdict) {
@@ -481,86 +483,136 @@ export default function App() {
             </div>
           )}
 
-          {verdict && verdict.status === 'ready' && (
-            <div className="verdict-plan">
-              <h1 className="dish-title">{verdict.title}</h1>
-              <p className="muted small">
-                {verdict.duration_min != null && <>用时约 {verdict.duration_min} 分钟 · </>}
-                {verdict.servings != null && <>约 {verdict.servings} 人份 · </>}
-                {verdict.purchase_count != null && <>{verdict.purchase_count === 0 ? '无需补购' : `补购 ${verdict.purchase_count} 项`}</>}
-              </p>
-              {verdict.used_items.length > 0 && (
-                <ul className="used-items">
-                  {verdict.used_items.map((u) => (
-                    <li key={u.id}>{u.name} · {u.qty}{u.unit}</li>
-                  ))}
-                </ul>
-              )}
-              <h2>做法</h2>
-              <ol className="steps">
-                {verdict.steps.map((s) => {
-                  const done = recoveredSteps.includes(s.n);
-                  return (
-                    <li key={s.n} className={done ? 'step done' : 'step'}>
-                      <label>
-                        <input type="checkbox" checked={done} onChange={() => toggleStep(s.n, done)} />
-                        <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
-                      </label>
-                      <p className="step-detail">{s.detail}</p>
-                    </li>
-                  );
-                })}
-              </ol>
-              {verdict.dishes && verdict.dishes.length > 1 && (
-                <>
-                  <h2>其他候选</h2>
-                  <div className="dish-cards">
-                    {verdict.dishes.slice(1).map((d, i) => (
-                      <article key={i} className="dish-card">
-                        <h3>{d.title}</h3>
-                        <p className="muted small">
-                          {d.duration_min != null && <>约 {d.duration_min} 分钟 · </>}
-                          {d.servings != null && <>约 {d.servings} 人份</>}
-                        </p>
-                        {d.used_items.length > 0 && (
-                          <ul className="used-items">
-                            {d.used_items.map((u) => (
-                              <li key={u.id}>{u.name} · {u.qty}{u.unit}</li>
-                            ))}
-                          </ul>
-                        )}
-                        <ol className="steps">
-                          {d.steps.map((s) => (
-                            <li key={s.n} className="step">
-                              <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
-                              <p className="step-detail">{s.detail}</p>
-                            </li>
-                          ))}
-                        </ol>
-                      </article>
-                    ))}
+          {verdict && verdict.status === 'ready' && (() => {
+            // 择一：主菜（verdict 顶层）或选中的候选；两道是替代方案，不能同时做
+            const candidates = (verdict.dishes || []).filter((d) => d && d.title && d.title !== verdict.title);
+            const activeDish = selectedDish != null ? (candidates.find((d) => d.title === selectedDish) || null) : null;
+            const dish = activeDish || {
+              title: verdict.title,
+              duration_min: verdict.duration_min,
+              servings: verdict.servings,
+              used_items: verdict.used_items,
+              steps: verdict.steps,
+              risks: verdict.risks || [],
+              note: verdict.note,
+              kind: null,
+              innovation: null,
+            };
+            const isMain = activeDish === null;
+            return (
+              <div className="verdict-plan">
+                {!isMain && <p className="muted small">已选择候选菜谱（与推荐方案二选一）。</p>}
+                <h1 className="dish-title">{dish.title}</h1>
+                {dish.kind === 'creative' && dish.innovation && (
+                  <div className="innovation-note">
+                    <p className="muted small">
+                      创新做法：{dish.innovation.techniques.join(' + ')}。{dish.innovation.method}
+                      {dish.innovation.effect ? <> 预期：{dish.innovation.effect}</> : null}
+                    </p>
                   </div>
-                </>
-              )}
-              {verdict.risks && verdict.risks.length > 0 && (
-                <>
-                  <h2>风险与补救</h2>
-                  <ul className="risks">
-                    {verdict.risks.map((r, i) => (
-                      <li key={i}>
-                        <strong>{r.risk}</strong>
-                        {r.remedy ? <> — {r.remedy}</> : null}
-                      </li>
+                )}
+                <p className="muted small">
+                  {dish.duration_min != null && <>用时约 {dish.duration_min} 分钟 · </>}
+                  {dish.servings != null && <>约 {dish.servings} 人份 · </>}
+                  {isMain && verdict.purchase_count != null && <>{verdict.purchase_count === 0 ? '无需补购' : `补购 ${verdict.purchase_count} 项`}</>}
+                </p>
+                {dish.used_items.length > 0 && (
+                  <ul className="used-items">
+                    {dish.used_items.map((u) => (
+                      <li key={u.id}>{u.name} · {u.qty}{u.unit}</li>
                     ))}
                   </ul>
-                </>
-              )}
-              {verdict.note && <p className="muted small">{verdict.note}</p>}
-              <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
-                编辑并重算
-              </button>
-            </div>
-          )}
+                )}
+                <h2>做法</h2>
+                <ol className="steps">
+                  {dish.steps.map((s) => {
+                    // 勾选进度绑定推荐方案的步骤编号；候选菜谱的编号与之无关，禁用勾选
+                    const done = isMain && recoveredSteps.includes(s.n);
+                    return (
+                      <li key={s.n} className={done ? 'step done' : 'step'}>
+                        <label>
+                          <input type="checkbox" checked={done} disabled={!isMain}
+                            onChange={() => toggleStep(s.n, done)} />
+                          <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
+                        </label>
+                        <p className="step-detail">{s.detail}</p>
+                      </li>
+                    );
+                  })}
+                </ol>
+                {candidates.length > 0 && (
+                  <>
+                    <h2>{isMain ? '其他候选' : '菜谱选择'}</h2>
+                    <p className="muted small">候选与推荐方案共用同一份库存，做哪道由你选。</p>
+                    <div className="dish-cards">
+                      {isMain && (
+                        <article className="dish-card selected">
+                          <h3>{verdict.title}</h3>
+                          <p className="muted small">推荐方案 · 当前展示</p>
+                        </article>
+                      )}
+                      {candidates.map((d) => (
+                        <article key={d.title} className={`dish-card ${!isMain && d.title === selectedDish ? 'selected' : ''}`}>
+                          <h3>{d.title}</h3>
+                          <p className="muted small">
+                            {d.kind === 'creative' ? '创新菜 · ' : ''}
+                            {d.duration_min != null && <>约 {d.duration_min} 分钟 · </>}
+                            {d.servings != null && <>约 {d.servings} 人份</>}
+                          </p>
+                          {d.used_items.length > 0 && (
+                            <ul className="used-items">
+                              {d.used_items.map((u) => (
+                                <li key={u.id}>{u.name} · {u.qty}{u.unit}</li>
+                              ))}
+                            </ul>
+                          )}
+                          <ol className="steps">
+                            {d.steps.map((s) => (
+                              <li key={s.n} className="step">
+                                <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
+                                <p className="step-detail">{s.detail}</p>
+                              </li>
+                            ))}
+                          </ol>
+                          {d.risks && d.risks.length > 0 && (
+                            <ul className="risks">
+                              {d.risks.map((r, i) => (
+                                <li key={i}>
+                                  <strong>{r.risk}</strong>
+                                  {r.remedy ? <> — {r.remedy}</> : null}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          <button type="button" className="btn-secondary" disabled={loading}
+                            onClick={() => setSelectedDish(isMain ? d.title : null)}>
+                            {isMain ? '做这道' : '换回推荐方案'}
+                          </button>
+                        </article>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {isMain && verdict.risks && verdict.risks.length > 0 && (
+                  <>
+                    <h2>风险与补救</h2>
+                    <ul className="risks">
+                      {verdict.risks.map((r, i) => (
+                        <li key={i}>
+                          <strong>{r.risk}</strong>
+                          {r.remedy ? <> — {r.remedy}</> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                {dish.note && <p className="muted small">{dish.note}</p>}
+                <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
+                  编辑并重算
+                </button>
+              </div>
+            );
+          })()}
 
           <button type="button" className="btn-ghost reset" onClick={reset}>换一组食材</button>
         </section>

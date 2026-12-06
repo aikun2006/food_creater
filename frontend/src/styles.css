@@ -183,6 +183,10 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 .dish-cards { display: flex; flex-direction: column; gap: 14px; margin-top: 8px; }
 .dish-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
 .dish-card h3 { margin: 0 0 4px; font-size: 1.05rem; }
+.dish-card.selected { border-color: var(--green-deep); background: var(--green-soft); }
+.dish-card .btn-secondary { margin-top: 8px; }
+.innovation-note { margin: 0 0 8px; padding: 8px 10px; background: var(--green-soft); border-radius: 6px; }
+.innovation-note p { margin: 0; }
 
 .reset { margin-top: 20px; }
 
