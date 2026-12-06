@@ -13,7 +13,7 @@
   ② 新版主持人平铺结构 {"status": "...", "title": "...", ..., "audit": {...},
      "events": [{"round","agent","text"}], "risks": [{"risk","remedy"}]}
 
-安全：证书校验（默认验证）、25s 超时、响应体上限、不跟随重定向、
+安全：证书校验（默认验证）、120s 超时、响应体上限、不跟随重定向、
 无自动重试。密钥与上游原文不入日志/异常详情。
 业务校验失败/未识别体/HTTP 异常 -> AgentArtsError。
 """
@@ -68,6 +68,10 @@ def _nonempty_str(v: Any, limit: int) -> Optional[str]:
 
 
 class AgentArtsPlanner:
+    # 拒绝跟随 30x：默认处理器会把 Authorization 复制到重定向目标，
+    # 造成凭据跨域转发。opener 只装 _NoRedirect，其余处理器走默认。
+    _opener = None  # 类级缓存；urllib 的默认 opener 是进程级全局，同样只建一次
+
     def __init__(
         self,
         url: str,
@@ -105,6 +109,8 @@ class AgentArtsPlanner:
         if auth_prefix is None:
             auth_prefix = "Bearer " if self._auth_header.lower() == "authorization" else ""
         self._auth_prefix = auth_prefix
+        if AgentArtsPlanner._opener is None:
+            AgentArtsPlanner._opener = urllib.request.build_opener(_NoRedirect)
 
     @classmethod
     def from_env(cls) -> "AgentArtsPlanner":
@@ -170,8 +176,8 @@ class AgentArtsPlanner:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(
-                req, timeout=TIMEOUT_SECONDS, context=None
+            with self._opener.open(
+                req, timeout=TIMEOUT_SECONDS
             ) as resp:
                 if getattr(resp, "status", 200) != 200:
                     raise _err(f"云端返回非 200 状态: {resp.status}")

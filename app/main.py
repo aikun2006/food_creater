@@ -263,6 +263,16 @@ def build_verdict(items: List[dict]):
 # ---------------------------------------------------------------------------
 
 
+def _agentarts_timeout() -> int:
+    """适配器实际请求超时（秒），日志口径与配置保持一致。"""
+    try:
+        from .agentarts import TIMEOUT_SECONDS
+
+        return TIMEOUT_SECONDS
+    except ImportError:
+        return 0
+
+
 def plan_with_agentarts(planner, items: List[dict]):
     """在锁外用固定 planner 调用云端工作流；返回 (verdict, events)。
 
@@ -357,7 +367,7 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
                 try:
                     verdict, events = plan_with_agentarts(planner, normalized)
                 except TimeoutError:
-                    logger.warning("agentarts 规划超时（25s）")
+                    logger.warning("agentarts 规划超时（%ss）", _agentarts_timeout())
                     raise HTTPException(status_code=504, detail="云端规划超时，可稍后重试")
                 except Exception as e:
                     if isinstance(e, HTTPException):
