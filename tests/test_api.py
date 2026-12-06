@@ -363,6 +363,32 @@ class AgentArtsApiTests(unittest.TestCase):
         self.assertEqual(body["verdict"]["title"], "番茄炒蛋")
         self.assertEqual([e["agent"] for e in body["events"]], ["主厨"])
 
+    def test_dishes_survive_snapshot_roundtrip(self):
+        """多菜候选随快照透传：确认响应与 GET /cases 都能看到完整 dishes。"""
+        v = _agentarts_verdict()
+        v["dishes"] = [
+            {"title": "番茄炒蛋", "duration_min": 12, "servings": 2,
+             "used_items": [{"id": "i1", "name": "鸡蛋", "qty": 2, "unit": "个"}],
+             "steps": [{"n": 1, "title": "备料", "detail": "打散。", "minutes": 2}],
+             "kind": "classic"},
+            {"title": "番茄铺心蛋饼", "duration_min": 12, "servings": 2,
+             "used_items": [{"id": "i1", "name": "鸡蛋", "qty": 2, "unit": "个"}],
+             "steps": [{"n": 1, "title": "打蛋", "detail": "打散加盐。", "minutes": 2}],
+             "kind": "creative",
+             "innovation": {"techniques": ["炒番茄收汁", "蛋饼铺底定型"], "method": "第 3 步收汁，第 4 步铺进蛋饼中心。"}},
+        ]
+        c = self.new_case()
+        with mock.patch("app.main.plan_with_agentarts", return_value=(v, _events())):
+            r = self.confirm(c["id"], FULL)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.json()["verdict"]["dishes"]), 2)
+        # 刷新恢复同样完整
+        snap = self.client.get(f"/cases/{c['id']}").json()
+        dishes = snap["verdict"]["dishes"]
+        self.assertEqual(len(dishes), 2)
+        self.assertEqual(dishes[1]["kind"], "creative")
+        self.assertEqual(dishes[1]["innovation"]["techniques"], ["炒番茄收汁", "蛋饼铺底定型"])
+
     def test_needs_review_maps_to_insufficient_with_issues(self):
         c = self.new_case()
         with mock.patch(

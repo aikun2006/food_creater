@@ -463,7 +463,13 @@ class AgentArtsPlanner:
 
     @staticmethod
     def _sanitize_dish(dish: Any, stock: dict[tuple[str, str], dict]) -> Optional[dict]:
-        """多菜候选：逐道清洗用料/步骤，剔除不在库存或超量的项，非法则丢弃该道。"""
+        """多菜候选：与主菜同规格校验，任一硬违规整道丢弃（不降级、不修补）。
+
+        与主菜 _validate_business 的 ready 分支同一套规则：
+        用料 ID 在库存内、单位一致、不超量、ID 唯一；步骤字段与分钟合法。
+        差异仅在于失败处理：主菜失败抛错（整个响应不可信），
+        候选失败丢弃该道（推荐菜仍可用，用户少一个选项而不是拿到坏选项）。
+        """
         if not isinstance(dish, dict):
             return None
         title = _nonempty_str(dish.get("title"), MAX_NAME_LEN)
@@ -471,39 +477,83 @@ class AgentArtsPlanner:
             return None
         duration = _finite_number(dish.get("duration_min"))
         servings = _finite_number(dish.get("servings"))
-        used: List[dict] = []
-        for u in (dish.get("used_items") or [])[:MAX_USED_ITEMS]:
-            if not isinstance(u, dict):
-                continue
-            iid = _nonempty_str(u.get("id"), 64)
-            unit = _nonempty_str(u.get("unit"), ALLOWED_UNITS_LIMIT)
-            qty = _finite_number(u.get("qty"))
-            if iid is None or unit is None or qty is None or qty <= 0:
-                continue
-            key = (iid, unit)
-            if key not in stock or qty > stock[key]["qty"]:
-                continue
-            used.append({"id": iid, "name": stock[key]["name"], "qty": qty, "unit": unit})
-        steps: List[dict] = []
-        for i, st in enumerate((dish.get("steps") or [])[:MAX_STEPS]):
-            if not isinstance(st, dict):
-                continue
-            t = _nonempty_str(st.get("title"), 60)
-            d = _nonempty_str(st.get("detail"), MAX_STEP_TEXT)
-            m = _finite_number(st.get("minutes"))
-            if t is None or d is None or m is None or not m.is_integer() or not (1 <= m <= MINUTES_MAX):
-                continue
-            steps.append({"n": i + 1, "title": t, "detail": d, "minutes": int(m)})
-        if not used or not steps:
+        if (
+            duration is None
+            or not duration.is_integer()
+            or not (MINUTES_MIN <= duration <= MINUTES_MAX)
+        ):
             return None
-        return {
+        if (
+            servings is None
+            or not servings.is_integer()
+            or not (SERVINGS_MIN <= servings <= SERVINGS_MAX)
+        ):
+            return None
+
+        used_raw = dish.get("used_items")
+        if not isinstance(used_raw, list) or not (1 <= len(used_raw) <= MAX_USED_ITEMS):
+            return None
+        used: List[dict] = []
+        seen_ids = set()
+        for u in used_raw:
+            if not isinstance(u, dict):
+                return None
+            iid = _nonempty_str(u.get("id"), 64)
+            qty = _finite_number(u.get("qty"))
+            unit = _nonempty_str(u.get("unit"), ALLOWED_UNITS_LIMIT)
+            if iid is None or qty is None or qty <= 0 or unit is None:
+                return None
+            if iid in seen_ids:
+                return None  # 候选内 ID 重复，与主菜同规格拒绝
+            seen_ids.add(iid)
+            key = (iid, unit)
+            if key not in stock:
+                return None  # 不在确认清单
+            if qty > stock[key]["qty"]:
+                return None  # 超库存
+            used.append({"id": iid, "name": stock[key]["name"], "qty": qty, "unit": unit})
+
+        steps_raw = dish.get("steps")
+        if not isinstance(steps_raw, list) or not (1 <= len(steps_raw) <= MAX_STEPS):
+            return None
+        steps: List[dict] = []
+        for i, s in enumerate(steps_raw):
+            if not isinstance(s, dict):
+                return None
+            st = _nonempty_str(s.get("title"), 60)
+            sd = _nonempty_str(s.get("detail"), MAX_STEP_TEXT)
+            sm = _finite_number(s.get("minutes"))
+            if st is None or sd is None or sm is None or not sm.is_integer() or not (
+                1 <= sm <= MINUTES_MAX
+            ):
+                return None
+            steps.append({"n": i + 1, "title": st, "detail": sd, "minutes": int(sm)})
+
+        risks = AgentArtsPlanner._collect_risks(dish.get("risks"))
+        out = {
             "title": title,
-            "duration_min": int(duration) if duration and duration.is_integer() and MINUTES_MIN <= duration <= MINUTES_MAX else None,
-            "servings": int(servings) if servings and servings.is_integer() and SERVINGS_MIN <= servings <= SERVINGS_MAX else None,
+            "duration_min": int(duration),
+            "servings": int(servings),
             "used_items": used,
             "steps": steps,
-            "risks": AgentArtsPlanner._collect_risks(dish.get("risks")),
         }
+        if risks:
+            out["risks"] = risks
+        # 创新菜元数据（可选）：kind/innovation 透传，字段非法则丢弃元数据保留菜谱
+        kind = dish.get("kind")
+        if isinstance(kind, str) and kind in ("classic", "creative"):
+            out["kind"] = kind
+        innovation = dish.get("innovation")
+        if isinstance(innovation, dict):
+            techniques = [t for t in (innovation.get("techniques") or []) if isinstance(t, str)][:4]
+            method = _nonempty_str(innovation.get("method"), 200)
+            effect = _nonempty_str(innovation.get("effect"), 200)
+            if techniques and method:
+                inv: Dict[str, Any] = {"techniques": techniques, "method": method}
+                if effect:
+                    inv["effect"] = effect
+                out["innovation"] = inv
+        return out
 
     @staticmethod
     def _validate_business(biz: dict, stock: dict[tuple[str, str], dict]) -> Tuple[dict, str, List[dict]]:

@@ -537,6 +537,80 @@ class FiveRoleContractTests(unittest.TestCase):
         self.assertEqual(len(verdict["dishes"]), 2)
         self.assertEqual(verdict["dishes"][1]["title"], "番茄炒蛋")
 
+    def _multi_dish_biz(self):
+        return {
+            "proposal": {"status": "ready", "title": "番茄蛋炒饭", "duration_min": 15, "servings": 2,
+                "used_items": [{"id": "i1", "qty": 2, "unit": "个"}, {"id": "i2", "qty": 1, "unit": "个"}],
+                "steps": [{"title": "备料", "detail": "切配。", "minutes": 3}]},
+            "audit": {"status": "pass", "reason": "ok"},
+            "events": [{"round": 1, "agent": "主厨", "text": "两个候选。"}],
+            "dishes": [
+                {"title": "番茄蛋炒饭", "duration_min": 15, "servings": 2,
+                 "used_items": [{"id": "i1", "qty": 2, "unit": "个"}],
+                 "steps": [{"title": "备料", "detail": "切配。", "minutes": 3}]},
+                {"title": "番茄炒蛋", "duration_min": 12, "servings": 2,
+                 "used_items": [{"id": "i2", "qty": 1, "unit": "个"}],
+                 "steps": [{"title": "合炒", "detail": "翻炒。", "minutes": 3}]},
+            ],
+        }
+
+    def test_dish_overstock_discards_whole_dish(self):
+        """候选超库存：整道丢弃（同规格硬校验），推荐菜不受影响。"""
+        biz = self._multi_dish_biz()
+        biz["dishes"][1]["used_items"][0]["qty"] = 999  # i2 库存只有 2
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["status"], "ready")
+        self.assertEqual(len(verdict["dishes"]), 1)
+        self.assertEqual(verdict["dishes"][0]["title"], "番茄蛋炒饭")
+
+    def test_dish_duplicate_id_discards(self):
+        biz = self._multi_dish_biz()
+        biz["dishes"][1]["used_items"].append({"id": "i2", "qty": 1, "unit": "个"})
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(len(verdict["dishes"]), 1)
+
+    def test_dish_unknown_item_and_bad_step_discard(self):
+        biz = self._multi_dish_biz()
+        biz["dishes"][1]["used_items"][0]["id"] = "nope"  # 不在清单
+        biz["dishes"][1]["steps"][0]["minutes"] = 0  # 非法分钟
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(len(verdict["dishes"]), 1)
+
+    def test_dish_missing_duration_discards(self):
+        """候选缺 duration_min：与主菜同规格，缺失即丢弃（不再降级为 None）。"""
+        biz = self._multi_dish_biz()
+        del biz["dishes"][1]["duration_min"]
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(len(verdict["dishes"]), 1)
+
+    def test_dish_innovation_metadata_passed_through(self):
+        """创新菜元数据（kind/innovation）合法时透传，非法时丢弃元数据保留菜谱。"""
+        biz = self._multi_dish_biz()
+        biz["dishes"][1]["kind"] = "creative"
+        biz["dishes"][1]["innovation"] = {
+            "techniques": ["炒番茄收汁", "蛋饼铺底定型"],
+            "method": "第 3 步收汁，第 4 步铺进蛋饼中心。",
+            "effect": "番茄集中在饼心。",
+        }
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        d = verdict["dishes"][1]
+        self.assertEqual(d["kind"], "creative")
+        self.assertEqual(d["innovation"]["techniques"], ["炒番茄收汁", "蛋饼铺底定型"])
+        # 非法 innovation（缺 method）：元数据丢弃，菜谱保留
+        biz2 = self._multi_dish_biz()
+        biz2["dishes"][1]["innovation"] = {"techniques": ["x"]}
+        verdict2, _ = self.plan_with({"output": json.dumps(biz2, ensure_ascii=False)})
+        self.assertNotIn("innovation", verdict2["dishes"][1])
+        self.assertEqual(len(verdict2["dishes"]), 2)
+
+    def test_dish_risks_kept_when_present(self):
+        biz = self._multi_dish_biz()
+        biz["dishes"][1]["risks"] = [{"risk": "糊锅", "remedy": "小火翻动"}]
+        verdict, _ = self.plan_with({"output": json.dumps(biz, ensure_ascii=False)})
+        self.assertEqual(verdict["dishes"][1]["risks"][0]["risk"], "糊锅")
+        # 无 risks 的候选不带空数组（与主菜行为一致）
+        self.assertNotIn("risks", verdict["dishes"][0])
+
     def test_needs_review_maps_to_insufficient_with_issues(self):
         biz = json.loads(json.dumps(REAL_BIZ))
         biz["proposal"]["status"] = "needs_review"
