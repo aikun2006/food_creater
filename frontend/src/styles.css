@@ -89,7 +89,7 @@ button, .btn-primary, .btn-secondary { font: inherit; cursor: pointer; }
   padding: 6px 10px; text-decoration: underline;
 }
 .btn-ghost:hover { color: var(--brick); }
-button:focus-visible, input:focus-visible, summary:focus-visible, label.btn-primary:focus-visible {
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, label.btn-primary:focus-visible {
   outline: 2px solid var(--brick); outline-offset: 2px;
 }
 input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
@@ -113,10 +113,10 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 .item-row { display: grid; grid-template-columns: 1fr 90px 70px; gap: 10px; }
 .field-name { grid-column: 1; }
 .field-qty, .field-unit { white-space: nowrap; }
-.field-expiry { grid-column: 1 / -1; margin-top: 8px; }
+.field-expiry, .field-rice-storage { grid-column: 1 / -1; margin-top: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 0.76rem; color: var(--ink-soft); }
-.field input {
+.field input, .field select {
   font: inherit; padding: 7px 9px; border: 1px solid var(--line);
   border-radius: var(--radius); background: #fff; color: var(--ink); width: 100%;
 }
@@ -157,6 +157,7 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
   padding: 8px 12px; border-radius: 6px; font-size: 0.9rem; line-height: 1.5;
 }
 .issues strong { color: var(--brick); font-size: 0.8rem; letter-spacing: 0.02em; }
+.safety-summary { margin-top: 18px; }
 
 /* 结论与剧本 */
 .verdict-plan { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
@@ -199,7 +200,6 @@ input[type="file"]:focus-visible + * { outline: 2px solid var(--brick); }
 .speak { margin: 0 0 12px; padding: 0; }
 .speak cite { display: block; font-style: normal; font-size: 0.76rem; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
 .speak p { margin: 0; font-size: 0.92rem; }
-.stream-state { color: var(--ink-soft); font-size: 0.85rem; margin: 0 0 12px; }
 .verdict-box { margin-top: 14px; padding: 14px 16px; border-radius: var(--radius); }
 .verdict-box.ok { background: var(--green-soft); color: var(--ink); border: 1px solid var(--green-deep); }
 .verdict-box.ok h3 { margin: 0 0 6px; color: var(--green-deep); }

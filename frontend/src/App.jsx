@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createCase, getCase, confirmCase, reconfirmCase, updateStep, openEventStream, getHealth } from './api.js';
+import { createCase, getCase, confirmCase, reconfirmCase, updateStep, getHealth } from './api.js';
 
 const AGENT_LABEL = {
   证物官: '证物官',
@@ -10,8 +10,11 @@ const AGENT_LABEL = {
   主持人: '主持人'
 };
 
-function unitQty(item) {
-  return `${item.qty}${item.unit}`;
+const EMPTY_EVENTS = [];
+
+function isCookedRice(name) {
+  // 与后端的熟饭门禁匹配范围保持一致，新添或改名也能显示保存情况。
+  return /(?<!生)米饭|炒饭|饭团|(?:隔夜|剩|熟)的?饭/u.test(name.trim());
 }
 
 function ItemForm({ item, onChange, onRemove, onStateChange }) {
@@ -41,6 +44,17 @@ function ItemForm({ item, onChange, onRemove, onStateChange }) {
           <input id={`expiry-${item.id}`} type="date" value={item.expiry || ''}
             onChange={(e) => onChange(item.id, { expiry: e.target.value || null })} />
         </div>
+        {isCookedRice(item.name) && (
+          <div className="field field-rice-storage">
+            <label htmlFor={`rice-storage-${item.id}`}>熟饭的保存情况</label>
+            <select id={`rice-storage-${item.id}`} value={item.rice_storage ?? 'unknown'}
+              onChange={(e) => onChange(item.id, { rice_storage: e.target.value })}>
+              <option value="unknown">保存情况待核对</option>
+              <option value="verified">已核实符合安全保存条件</option>
+              <option value="unsafe">确认保存不当</option>
+            </select>
+          </div>
+        )}
       </div>
       {isCandidate && (
         <div className="candidate-meta">
@@ -58,10 +72,11 @@ function ItemForm({ item, onChange, onRemove, onStateChange }) {
           )}
         </div>
       )}
+      {item.safety_issue && <p className="muted small">上次会诊：{item.safety_issue.message}</p>}
       <div className="item-actions">
-        <div className="state-toggle" role="radiogroup" aria-label={`「${item.name || '未命名食材'}」的处置状态`}>
-          <button type="button" className={item.state === 'usable' ? 'active' : ''} onClick={() => onStateChange(item.id, 'usable')}>可用</button>
-          <button type="button" className={item.state === 'discard' ? 'active' : ''} onClick={() => onStateChange(item.id, 'discard')}>弃用</button>
+        <div className="state-toggle" role="group" aria-label={`「${item.name || '未命名食材'}」的处置状态`}>
+          <button type="button" aria-pressed={item.state === 'usable'} className={item.state === 'usable' ? 'active' : ''} onClick={() => onStateChange(item.id, 'usable')}>可用</button>
+          <button type="button" aria-pressed={item.state === 'discard'} className={item.state === 'discard' ? 'active' : ''} onClick={() => onStateChange(item.id, 'discard')}>弃用</button>
         </div>
         <button type="button" className="btn-ghost" onClick={() => onRemove(item.id)}>移除</button>
       </div>
@@ -76,31 +91,24 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [items, setItems] = useState([]);
   const [caseData, setCaseData] = useState(null);
-  const [events, setEvents] = useState([]);
-  const [verdict, setVerdict] = useState(null);
-  const [streamState, setStreamState] = useState('idle'); // idle | connecting | open | done | lost
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [recoveredSteps, setRecoveredSteps] = useState([]);
   const [waited, setWaited] = useState(0);
   const [editing, setEditing] = useState(false); // 已确认案例的同案编辑态
   const [selectedDish, setSelectedDish] = useState(null); // 择一：null=主菜（verdict 顶层）
-  const closeRef = useRef(null);
-  const logRef = useRef(null);
   const previewBlob = useRef(null);
+  const verdict = caseData?.verdict;
+  const events = caseData?.events ?? EMPTY_EVENTS;
+  const recoveredSteps = caseData?.completed_steps ?? [];
 
   useEffect(() => {
     getHealth().then(setHealth).catch(() => setHealth(null));
   }, []);
 
-  // 统一应用案例快照：确认/重算响应与 GET /cases 恢复共用同一份逻辑。
-  // 一起载入裁决、发言、库存和完成步骤；不足/待核对/成案都写案例 URL。
+  // 以完整快照为准，开案、确认、重算和刷新共用同一条路径。
   function applyCaseSnapshot(c) {
     setCaseData(c);
     setItems(c.items || []);
-    setEvents(c.events || []);
-    setVerdict(c.verdict || null);
-    setRecoveredSteps(c.completed_steps || []);
     setEditing(false); // 新快照退出编辑态
     setSelectedDish(null); // 新快照回到主菜（推荐方案）
     if (c.verdict && c.verdict.status === 'insufficient') {
@@ -119,29 +127,22 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const cid = params.get('case');
-    if (!cid) return;
+    if (!cid) return undefined;
+    let cancelled = false;
     setLoading(true);
     getCase(cid).then((c) => {
-      setPreviewUrl(null);
-      applyCaseSnapshot(c);
-      // 已确认但裁决缺失（历史数据）：用 SSE 回放补齐
-      if (c.status === 'planned' && !c.verdict) {
-        startStream(c);
-      }
+      if (!cancelled) applyCaseSnapshot(c);
     }).catch((e) => {
+      if (cancelled) return;
       setError(`恢复案例失败：${e.message}`);
       setMode('error');
-    }).finally(() => setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => () => { if (closeRef.current) closeRef.current(); }, []);
-
-  useEffect(() => {
-    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [events]);
-
-  // 等待计时：云端会诊通常 35-60 秒，给用户可见的进度
+  // 显示本次实际等待时间。
   useEffect(() => {
     if (!loading) { setWaited(0); return undefined; }
     const timer = setInterval(() => setWaited((s) => s + 1), 1000);
@@ -160,7 +161,13 @@ export default function App() {
   }, [items]);
 
   function updateItem(id, patch) {
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)));
+    setItems((prev) => prev.map((item) => {
+      if (item.id !== id) return item;
+      if (patch.name != null && patch.name.trim() !== item.name.trim()) {
+        return { ...item, ...patch, rice_storage: 'unknown', safety_issue: undefined };
+      }
+      return { ...item, ...patch };
+    }));
   }
   function removeItem(id) {
     setItems((prev) => prev.filter((i) => i.id !== id));
@@ -185,13 +192,9 @@ export default function App() {
   async function start(photo) {
     setLoading(true);
     setError(null);
-    setEvents([]);
-    setVerdict(null);
     try {
       const c = await createCase(photo || null);
-      setCaseData(c);
-      setItems(c.items || []);
-      setMode('review');
+      applyCaseSnapshot(c);
     } catch (e) {
       setError(`创建案例失败：${e.message}`);
       setMode('error');
@@ -200,47 +203,13 @@ export default function App() {
     }
   }
 
-  function startStream(c) {
-    setStreamState('connecting');
-    if (closeRef.current) closeRef.current();
-    closeRef.current = openEventStream({
-      id: c.id,
-      onOpen: () => setStreamState('open'),
-      onEvent: (s) => {
-        // 迟到的旧案例回调直接丢弃，不污染当前案例
-        if (!caseData || caseData.id !== c.id) return;
-        setEvents((prev) => {
-          // 重连/恢复场景 SSE 会重放全量发言，按事件标识（或 round+agent 兜底）去重
-          const keyOf = (e) => e.id != null ? `id:${e.id}` : `${e.round}:${e.agent}`;
-          const key = keyOf(s);
-          if (prev.some((e) => keyOf(e) === key)) return prev;
-          return [...prev, s];
-        });
-      },
-      onVerdict: (v) => {
-        if (!caseData || caseData.id !== c.id) return;
-        setVerdict(v);
-        setCaseData((prev) => (prev ? { ...prev, verdict: v } : prev));
-      },
-      onError: () => setStreamState((prev) => (prev === 'done' ? prev : 'lost')),
-      onDone: () => setStreamState('done')
-    });
-  }
-
   async function confirm() {
     if (!caseData) return;
     setLoading(true);
     setError(null);
     try {
       const c = await confirmCase(caseData.id, items);
-      // 确认响应已含完整快照（items/verdict/events），直接应用；
-      // SSE 仅用于补充与回放，断流不影响结果可见。
       applyCaseSnapshot(c);
-      if (c.status !== 'insufficient') {
-        // 快照与 SSE 会重放全量发言：流会带回完整 events，先清空避免重复渲染
-        setEvents([]);
-        startStream(c);
-      }
     } catch (e) {
       setError(`确认失败：${e.message}`);
       // 技术错误时保留正在编辑的清单，供原案重试
@@ -254,7 +223,13 @@ export default function App() {
     if (currentlyDone) return; // 首轮：不撤销（后端契约只记录 done_at）
     try {
       const c = await updateStep(caseData.id, n, { done_at: new Date().toISOString() });
-      setRecoveredSteps(c.completed_steps || []);
+      setCaseData((previous) => {
+        if (!previous || previous.id !== c.id || previous.version !== caseData.version || c.version !== caseData.version) {
+          return previous;
+        }
+        const completed = new Set([...(previous.completed_steps || []), ...(c.completed_steps || [])]);
+        return { ...previous, completed_steps: [...completed] };
+      });
     } catch (e) {
       setError(`更新时序失败：${e.message}`);
     }
@@ -268,10 +243,6 @@ export default function App() {
     try {
       const c = await reconfirmCase(caseData.id, items, caseData.version);
       applyCaseSnapshot(c);
-      if (c.status !== 'insufficient') {
-        setEvents([]);
-        startStream(c);
-      }
     } catch (e) {
       if (e.status === 409) {
         setError(`${e.message} 点击「重新载入」获取最新清单。`);
@@ -299,15 +270,19 @@ export default function App() {
     }
   }
 
+  function editCase() {
+    // 门禁排除的行原本被标为可用，重算时让服务端按补录后的事实重新判断。
+    setItems((caseData.items || []).map((item) => (
+      item.safety_issue ? { ...item, state: 'usable' } : item
+    )));
+    setEditing(true);
+  }
+
   function reset() {
-    if (closeRef.current) closeRef.current();
-    closeRef.current = null;
     setCaseData(null);
     setItems([]);
-    setEvents([]);
-    setVerdict(null);
-    setRecoveredSteps([]);
-    setStreamState('idle');
+    setEditing(false);
+    setSelectedDish(null);
     setMode('start');
     setError(null);
     setFile(null);
@@ -363,7 +338,7 @@ export default function App() {
             <dl className="sample-items">
               <div><dt>鸡蛋</dt><dd>3 个</dd></div>
               <div><dt>番茄</dt><dd>2 个</dd></div>
-              <div><dt>米饭</dt><dd>300 克</dd></div>
+              <div><dt>隔夜米饭</dt><dd>300 克</dd></div>
             </dl>
             <button type="button" className="btn-secondary" disabled={loading} onClick={() => start(null)}>用示例试试</button>
           </section>
@@ -388,11 +363,15 @@ export default function App() {
   }
 
   const inReview = mode === 'review' || editing; // 编辑态复用核对表单（同案重算）
-  const streamBadge = { connecting: '连接会诊中……', open: '会诊进行中', done: '会诊结束', lost: '连接中断', idle: '' }[streamState];
   const draft = caseData?.draft;
 
   // 待核对（needs_review）：显示关联食材与具体问题
   const issues = verdict?.issues || [];
+  const unlistedSafetyItems = (caseData?.items ?? []).filter((item) => (
+    item.safety_issue && !issues.some((issue) => (
+      issue.code === item.safety_issue.code && issue.item_ids?.includes(item.id)
+    ))
+  ));
 
   return (
     <div className="shell">
@@ -405,11 +384,14 @@ export default function App() {
           {inReview && (
             <>
               <h1 className="pane-title">核对食材</h1>
-              {previewUrl && (
+              {caseData?.source === 'photo' && previewUrl && (
                 <figure className="preview small">
                   <img src={previewUrl} alt="食材照片预览" />
                 </figure>
               )}
+              <p className="muted small">刷新可恢复上次保存的清单，未提交的修改会丢失。
+                {caseData?.source === 'photo' && ' 照片预览只在选图的页面保留。'}
+              </p>
               {caseData?.source === 'photo' && !draft && <p className="muted">照着照片添加食材，再选可用或弃用。</p>}
               {caseData?.source === 'photo' && draft && (
                 <div className="draft-note">
@@ -439,7 +421,7 @@ export default function App() {
               </ul>
               <div className="item-footer">
                 <button type="button" className="btn-secondary" onClick={addItem}>添加食材</button>
-                {items.length > 0 && <span className="muted small">{items.length} 项，{usableCount} 项可用</span>}
+                {items.length > 0 && <span className="muted small">{items.length} 项，{usableCount} 项标为可用</span>}
               </div>
               <div className="confirm-block">
                 {needReview && <p className="muted small">给每项食材选「可用」或「弃用」。</p>}
@@ -451,11 +433,11 @@ export default function App() {
                     <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={reconfirm}>
                       {loading ? (waited > 0 ? `正在重新会诊…（已等待 ${waited} 秒）` : '正在重新安排做法…') : '重新会诊'}
                     </button>
-                    <button type="button" className="btn-ghost" disabled={loading} onClick={reloadCase}>取消编辑</button>
+                    <button type="button" className="btn-ghost" disabled={loading} onClick={reloadCase}>取消编辑并重新载入</button>
                   </>
                 ) : (
                   <button type="button" className="btn-primary" disabled={needReview || anyEmpty || items.length === 0 || loading} onClick={confirm}>
-                    {loading ? (waited > 0 ? `正在会诊…（已等待 ${waited} 秒，通常约 40 秒）` : '正在安排做法…') : '生成做饭计划'}
+                    {loading ? (waited > 0 ? `正在会诊…（已等待 ${waited} 秒）` : '正在安排做法…') : '生成做饭计划'}
                   </button>
                 )}
               </div>
@@ -480,7 +462,7 @@ export default function App() {
               {verdict.needs_review && (
                 <p className="muted small">补齐上述信息后，点「编辑并重算」在同一案例里带上补充事实重新会诊。</p>
               )}
-              <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
+              <button type="button" className="btn-secondary" disabled={loading || editing} onClick={editCase}>
                 编辑并重算
               </button>
             </div>
@@ -534,7 +516,7 @@ export default function App() {
                     return (
                       <li key={s.n} className={done ? 'step done' : 'step'}>
                         <label>
-                          <input type="checkbox" checked={done} disabled={!isMain}
+                          <input type="checkbox" checked={done} disabled={!isMain || loading || editing}
                             onChange={() => toggleStep(s.n, done)} />
                           <span className="step-title">第 {s.n} 步 · {s.title}（{s.minutes} 分钟）</span>
                         </label>
@@ -610,23 +592,42 @@ export default function App() {
                   </>
                 )}
                 {dish.note && <p className="muted small">{dish.note}</p>}
-                <button type="button" className="btn-secondary" disabled={loading} onClick={() => setEditing(true)}>
+                <button type="button" className="btn-secondary" disabled={loading || editing} onClick={editCase}>
                   编辑并重算
                 </button>
               </div>
             );
           })()}
 
-          <button type="button" className="btn-ghost reset" onClick={reset}>换一组食材</button>
+          {!inReview && unlistedSafetyItems.length > 0 && (
+            <section className="safety-summary">
+              <h2 className="pane-title">本次排除的食材</h2>
+              <ul className="issues">
+                {unlistedSafetyItems.map((item) => (
+                  <li key={item.id}>
+                    <strong>{item.name}</strong> · {item.safety_issue.message}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <button type="button" className="btn-ghost reset" disabled={loading} onClick={reset}>换一组食材</button>
         </section>
 
         <section className="pane pane-right" aria-label="会诊记录">
           <h2 className="pane-title">会诊记录</h2>
-          {streamBadge && <p className="stream-state">{streamBadge}</p>}
-          {groupedEvents.length === 0 && (
-            <p className="muted">{inReview ? '生成计划后可查看。' : (streamState === 'connecting' ? '正在整理记录…' : '暂无记录。')}</p>
+          {events.length > 0 && provider === 'demo' && (
+            <p className="muted small">以下角色记录由本地演示规则生成。</p>
           )}
-          <div className="log" ref={logRef}>
+          {events.length > 0 && provider === 'agentarts' && (
+            <p className="muted small">{events.every((event) => event.source === 'summary')
+              ? '工作流未返回角色记录，以下为系统摘要。'
+              : '以下为 AgentArts 工作流返回的会诊记录。'}</p>
+          )}
+          {events.length === 0 && (
+            <p className="muted">{verdict ? '暂无记录。' : '会诊结束后可查看。'}</p>
+          )}
+          <div className="log">
             {groupedEvents.map(([round, evs]) => (
               <div key={round} className="round">
                 <p className="round-label">第 {round} 轮</p>

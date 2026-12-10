@@ -56,23 +56,3 @@ export function updateStep(id, n, payload) {
     body: JSON.stringify(payload)
   });
 }
-
-export function openEventStream({ id, onEvent, onVerdict, onOpen, onError, onDone }) {
-  const es = new EventSource(`/cases/${encodeURIComponent(id)}/events`);
-  let closed = false;
-  const close = () => { if (!closed) { closed = true; try { es.close(); } catch { /* ignore */ } } };
-  es.addEventListener('open', () => onOpen && onOpen());
-  es.addEventListener('agent_speak', (e) => {
-    try { onEvent(JSON.parse(e.data)); } catch { /* ignore */ }
-  });
-  es.addEventListener('verdict', (e) => {
-    try { onVerdict(JSON.parse(e.data)); } catch { /* ignore */ }
-    close();
-    onDone && onDone();
-  });
-  es.addEventListener('error', () => {
-    onError && onError();
-    // 服务端在 verdict 后关闭连接；此处仅报告，交由上层判定是否恢复
-  });
-  return close;
-}
