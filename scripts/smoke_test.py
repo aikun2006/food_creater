@@ -20,12 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.agentarts import TIMEOUT_SECONDS, AgentArtsError, AgentArtsPlanner  # noqa: E402
 
-# 与网页「用示例试试」同一组数据；i4 弃用项用于验证不穿透
+# 只用足量的主料和调味料做直连自检；完整的证据门控走 regress.py。
 ITEMS = [
     {"id": "i1", "name": "鸡蛋", "qty": 3, "unit": "个", "state": "usable", "expiry": None},
     {"id": "i2", "name": "番茄", "qty": 2, "unit": "个", "state": "usable", "expiry": None},
-    {"id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None},
-    {"id": "i4", "name": "奶油", "qty": 200, "unit": "克", "state": "discard", "expiry": "2025-01-01"},
+    {"id": "i3", "name": "食用油", "qty": 20, "unit": "克", "state": "usable", "expiry": None},
+    {"id": "i4", "name": "盐", "qty": 5, "unit": "克", "state": "usable", "expiry": None},
 ]
 
 
@@ -76,9 +76,12 @@ def main() -> int:
     print("会诊发言:")
     if events:
         for ev in events:
+            if ev.get("source") == "summary":
+                print(f"  系统摘要: {ev['text']}")
+                continue
             print(f"  第{ev['round']}轮 {ev['agent']}: {ev['text']}")
     else:
-        print("  （工作流未返回 events，后端会退回主厨/管家两条固定发言）")
+        print("  （工作流没有可展示的角色记录）")
     return 0
 
 

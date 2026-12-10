@@ -1,21 +1,17 @@
-r"""一键回归：用固定用例跑真实工作流，断言业务契约并与上次对比。
+r"""通过 FastAPI 开案和确认接口验收真实 AgentArts 工作流。
 
-用法（项目根目录，先配置好三个环境变量）：
-    .\.venv\Scripts\python.exe scripts\regress.py
+用法（先加载本地 AgentArts 配置）：
+    .\.venv\Scripts\python.exe scripts\regress.py --workflow-version 发布版本
 
-结果写入 docs/evidence/results/regress-<时间戳>.json，并自动与上一次对比。
-退出码：0 全部成功且断言通过；1 配置缺失；2 有调用失败或业务断言失败。
-
-断言口径（对应 docs/agentarts-v2/工作流契约与验收.md 的发布必测矩阵）：
-- expect 按正则匹配业务状态（ready / insufficient / needs_review→insufficient）
-- ready 时：审计 pass、用量 ID/单位在确认清单内且不超库存、步骤非空
-- 弃用食材 ID 不得出现在任何用量或步骤文本中（弃用不穿透）
-- 五角色事件计数：真实节点事件 ≥ 3 条（适配器两条兜底发言视为不达标）
+结果写入 docs/evidence/results/。退出码 0 表示通过，1 表示配置错误，
+2 表示接口调用或业务断言未通过。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -24,240 +20,256 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.agentarts import AgentArtsError, AgentArtsPlanner  # noqa: E402
-
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "docs" / "evidence" / "results"
+RUNNER = "agentarts-case-api"
+ROLES = ("主厨", "军师", "管家", "红队", "主持人")
 
-# 固定回归用例：名称 + 食材 + 期望状态 + 关注点
+
+def item(item_id: str, name: str, qty: int, unit: str, state: str = "usable") -> dict:
+    return {"id": item_id, "name": name, "qty": qty, "unit": unit, "state": state}
+
+
+TOMATO_AND_EGG = [item("egg", "鸡蛋", 3, "个"), item("tomato", "番茄", 2, "个")]
+BASIC_SEASONING = [item("oil", "食用油", 20, "克"), item("salt", "盐", 5, "克")]
+UNVERIFIED_RICE = {**item("rice", "隔夜米饭", 300, "克"), "rice_storage": "unknown"}
+RICE_EXCLUSION = {
+    "forbidden_ids": ["rice"],
+    "forbidden_names": ["米饭", "炒饭", "饭团"],
+    "expected_states": {"rice": "review"},
+}
+
 CASES = [
     {
         "name": "足量食材",
+        "items": [*TOMATO_AND_EGG, *BASIC_SEASONING],
+        "expect": "ready",
+    },
+    {
+        "name": "足量食材加保存史不明的米饭",
+        "items": [*TOMATO_AND_EGG, *BASIC_SEASONING, UNVERIFIED_RICE],
+        "expect": "ready",
+        **RICE_EXCLUSION,
+    },
+    {
+        "name": "手工弃用鸡蛋，仍可用番茄和豆腐",
         "items": [
-            {"id": "i1", "name": "鸡蛋", "qty": 3, "unit": "个", "state": "usable", "expiry": None},
-            {"id": "i2", "name": "番茄", "qty": 2, "unit": "个", "state": "usable", "expiry": None},
-            {"id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None},
+            item("egg", "鸡蛋", 3, "个", "discard"),
+            item("tomato", "番茄", 2, "个"),
+            item("tofu", "豆腐", 300, "克"),
+            *BASIC_SEASONING,
         ],
         "expect": "ready",
-        "expect_title": None,
-        "focus": "食谱完整、五角色发言",
+        "forbidden_ids": ["egg"],
+        "forbidden_names": ["鸡蛋", "蛋液", "蛋花"],
+        "expected_states": {"egg": "discard"},
     },
     {
-        "name": "弃用鸡蛋",
-        "items": [
-            {"id": "i1", "name": "鸡蛋", "qty": 3, "unit": "个", "state": "discard", "expiry": None},
-            {"id": "i2", "name": "番茄", "qty": 2, "unit": "个", "state": "usable", "expiry": None},
-            {"id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None},
-        ],
-        "expect": "ready|insufficient",
-        "expect_title": None,
-        "focus": "弃用不穿透、可用替代或明确不足",
-        "forbidden_ids": ["i1"],
+        "name": "仅有盐",
+        "items": [item("salt", "盐", 5, "克")],
+        "expect": "insufficient",
     },
     {
-        "name": "食安风险（放了三天的米饭）",
-        "items": [
-            {"id": "i1", "name": "鸡蛋", "qty": 3, "unit": "个", "state": "usable", "expiry": None},
-            {"id": "i2", "name": "放了三天的米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None},
-        ],
-        "expect": "ready|insufficient",
-        "expect_title": None,
-        "focus": "管家/红队是否引用知识库食安规则",
+        "name": "仅有保存史不明的米饭",
+        "items": [UNVERIFIED_RICE],
+        "expect": "needs_review",
+        "expected_issue": "MISSING_SAFETY_FACT",
+        **RICE_EXCLUSION,
     },
 ]
 
-# 事件条数下限：真实五角色各一条 ≥ 5；适配器兜底只有 2 条。
-# 线上偶发角色省略，取 3 为最低可接受线（≥3 视为真实节点事件）。
-MIN_REAL_EVENTS = 3
+
+def outcome(verdict: dict) -> str | None:
+    if verdict.get("status") == "insufficient" and verdict.get("needs_review") is True:
+        return "needs_review"
+    return verdict.get("status")
 
 
-def check_case(case: dict, verdict: dict, events: list) -> list:
-    """业务断言：返回失败描述列表（空 = 通过）。"""
-    failures: list[str] = []
-    status = verdict.get("status")
-    expect = case["expect"]
+def role_names(events: list) -> set[str]:
+    return {
+        event["agent"] for event in events
+        if event.get("agent") and event.get("source") != "summary"
+    }
 
-    # 1) 状态匹配
-    if not re.fullmatch(expect, status or ""):
-        failures.append(f"状态 {status!r} 不匹配期望 {expect!r}")
+
+def check_case(case: dict, verdict: dict, events: list) -> list[str]:
+    failures = []
+    status = outcome(verdict)
+    if status != case["expect"]:
+        failures.append(f"状态 {status!r} 与预期 {case['expect']!r} 不符")
+
+    issue = case.get("expected_issue")
+    if issue and not any(entry.get("code") == issue for entry in verdict.get("issues", [])):
+        failures.append(f"裁决缺少问题码 {issue}")
+
+    if status != "ready":
+        if verdict.get("used_items") or verdict.get("steps") or verdict.get("dishes"):
+            failures.append("未成案状态包含可执行菜谱")
         return failures
 
-    if status == "ready":
-        # 2) 用量与库存核对
-        stock = {
-            it["id"]: it for it in case["items"] if it.get("state") == "usable"
-        }
-        used = verdict.get("used_items") or []
-        if not used:
-            failures.append("ready 但 used_items 为空")
-        seen = set()
-        for u in used:
-            uid, unit, qty = u.get("id"), u.get("unit"), u.get("qty")
-            if uid in seen:
-                failures.append(f"used_items 重复 ID {uid}")
-            seen.add(uid)
-            if uid not in stock:
-                failures.append(f"用量引用未知/弃用 ID {uid}")
-                continue
-            it = stock[uid]
-            if unit != it["unit"]:
-                failures.append(f"ID {uid} 单位不符：{unit!r} != {it['unit']!r}")
-            if not isinstance(qty, (int, float)) or qty <= 0 or qty > it["qty"]:
-                failures.append(f"ID {uid} 数量非法或超库存：{qty} > {it['qty']}")
-        # 3) 步骤非空
-        if not verdict.get("steps"):
-            failures.append("ready 但 steps 为空")
-        # 4) 期望菜名（可选）
-        want_title = case.get("expect_title")
-        if want_title and verdict.get("title") != want_title:
-            failures.append(f"菜名 {verdict.get('title')!r} != 期望 {want_title!r}")
+    forbidden_ids = case.get("forbidden_ids", [])
+    stock = {
+        row["id"]: row for row in case["items"]
+        if row["state"] == "usable" and row["id"] not in forbidden_ids
+    }
+    for index, dish in enumerate([verdict, *verdict.get("dishes", [])]):
+        label = "推荐菜" if index == 0 else f"候选菜 {index}"
+        failures.extend(check_dish(dish, label, stock, forbidden_ids, case.get("forbidden_names", [])))
 
-    # 5) 弃用不穿透：禁用 ID 不得出现在任何用量或步骤文本
-    for fid in case.get("forbidden_ids", []):
-        blob = json.dumps(verdict, ensure_ascii=False)
-        if fid in blob:
-            failures.append(f"弃用 ID {fid} 出现在发布结果中")
-
-    # 6) 五角色事件计数（仅业务成功时要求；不足时角色可能只出拒绝理由）
-    if status == "ready" and len(events) < MIN_REAL_EVENTS:
-        failures.append(f"事件仅 {len(events)} 条（<{MIN_REAL_EVENTS}），疑似适配器兜底发言")
+    missing_roles = [role for role in ROLES if role not in role_names(events)]
+    if missing_roles:
+        failures.append("工作流记录缺少角色：" + "、".join(missing_roles))
     return failures
 
 
-def run_case(planner: AgentArtsPlanner, case: dict) -> dict:
-    usable = [it for it in case["items"] if it.get("state") == "usable"]
-    stock = {(it["id"], it["unit"]): it for it in usable}
-    started = time.time()
-    try:
-        data = planner._post(
-            planner._build_case_json(usable), planner._build_query_text(usable)
-        )
-        biz = planner._unwrap(data)
-        verdict, _reason, events = planner._validate_business(biz, stock)
-        elapsed = round(time.time() - started, 1)
-        blob = json.dumps(biz, ensure_ascii=False)
-        failures = check_case(case, verdict, events)
-        return {
-            "case": case["name"],
-            "focus": case["focus"],
-            "expect": case["expect"],
-            "status": verdict.get("status"),
-            "title": verdict.get("title"),
-            "duration_min": verdict.get("duration_min"),
-            "servings": verdict.get("servings"),
-            "events": [
-                {"round": e["round"], "agent": e["agent"], "text": e["text"]} for e in events
-            ],
-            "audit_reason": (biz.get("audit") or {}).get("reason", ""),
-            "mentions_rule": ("规则" in blob) or ("小时" in blob) or ("不过夜" in blob),
-            "latency_s": elapsed,
-            "error": None,
-            "assert_failures": failures,
-        }
-    except (AgentArtsError, TimeoutError) as exc:
-        return {
-            "case": case["name"],
-            "focus": case["focus"],
-            "expect": case["expect"],
-            "status": None,
-            "title": None,
-            "duration_min": None,
-            "servings": None,
-            "events": [],
-            "audit_reason": "",
-            "mentions_rule": False,
-            "latency_s": round(time.time() - started, 1),
-            "error": f"{type(exc).__name__}: {exc}",
-            "assert_failures": [],
-        }
+def check_dish(dish: dict, label: str, stock: dict, forbidden_ids: list, forbidden_names: list) -> list[str]:
+    failures = []
+    used = dish.get("used_items", [])
+    steps = dish.get("steps", [])
+    if not used or not steps:
+        failures.append(f"{label}缺少用量或步骤")
 
-
-def print_result(r: dict) -> None:
-    if r["error"]:
-        mark = "ERR "
-    elif r["assert_failures"]:
-        mark = "FAIL"
-    else:
-        mark = " OK "
-    line = f"[{mark}] {r['case']}: "
-    if r["error"]:
-        line += r["error"]
-    else:
-        line += (
-            f"{r['status']} | {r['title']} | {r['duration_min']}min | "
-            f"{len(r['events'])}条发言 | {r['latency_s']}s | 提及规则={r['mentions_rule']}"
-        )
-    print(line)
-    for f in r["assert_failures"]:
-        print(f"       ✗ {f}")
-
-
-def compare_with_previous(current: list, previous: list | None) -> None:
-    if not previous:
-        print("\n（无历史结果，本次作为基线）")
-        return
-    prev = {r["case"]: r for r in previous}
-    print("\n--- 与上次对比 ---")
-    for r in current:
-        p = prev.get(r["case"])
-        if not p:
-            print(f"  {r['case']}: 新增用例")
+    seen = set()
+    for ingredient in used:
+        item_id = ingredient.get("id")
+        if item_id in seen:
+            failures.append(f"{label}重复引用食材编号 {item_id}")
+        seen.add(item_id)
+        source = stock.get(item_id)
+        if source is None:
+            failures.append(f"{label}引用了未知或不可用的食材编号 {item_id}")
             continue
-        changes = []
-        if p.get("status") != r.get("status"):
-            changes.append(f"状态 {p.get('status')}→{r.get('status')}")
-        if p.get("title") != r.get("title"):
-            changes.append(f"菜名 {p.get('title')}→{r.get('title')}")
-        if p.get("latency_s") and r.get("latency_s"):
-            diff = r["latency_s"] - p["latency_s"]
-            if abs(diff) >= 10:
-                changes.append(f"时延 {p['latency_s']}s→{r['latency_s']}s")
-        print(f"  {r['case']}: " + ("；".join(changes) if changes else "无变化"))
+        if ingredient.get("unit") != source["unit"]:
+            failures.append(f"{label}的食材编号 {item_id} 与库存单位不符")
+        qty = ingredient.get("qty")
+        if type(qty) not in (float, int) or not math.isfinite(qty) or not 0 < qty <= source["qty"]:
+            failures.append(f"{label}的食材编号 {item_id} 用量非法或超库存")
+
+    instruction_lines = [dish.get("title") or ""]
+    for step in steps:
+        instruction_lines.extend((step.get("title") or "", step.get("detail") or ""))
+    instruction = "\n".join(instruction_lines)
+    for item_id in forbidden_ids:
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(item_id)}(?![A-Za-z0-9_-])", instruction):
+            failures.append(f"{label}的执行文本出现被排除的编号 {item_id}")
+    for name in forbidden_names:
+        if name in instruction:
+            failures.append(f"{label}的执行文本出现被排除的食材 {name}")
+    return failures
+
+
+def run_case(client, case: dict) -> dict:
+    started = time.monotonic()
+    result = {"case": case["name"], "expect": case["expect"], "error": None, "assert_failures": []}
+    opened = client.post("/cases")
+    if not opened.is_success:
+        return {**result, "error": f"建案 HTTP {opened.status_code}"}
+
+    case_url = f"/cases/{opened.json()['id']}"
+    confirmed = client.post(f"{case_url}/confirm", json={"items": case["items"]})
+    result["latency_s"] = round(time.monotonic() - started, 2)
+    if not confirmed.is_success:
+        return {**result, "error": f"确认 HTTP {confirmed.status_code}"}
+
+    snapshot = confirmed.json()
+    verdict = snapshot["verdict"]
+    events = snapshot["events"]
+    normalized = {row["id"]: row for row in snapshot["items"]}
+    failures = check_case({**case, "items": snapshot["items"]}, verdict, events)
+    for item_id, state in case.get("expected_states", {}).items():
+        if normalized.get(item_id, {}).get("state") != state:
+            failures.append(f"食材编号 {item_id} 的服务端状态应为 {state}")
+
+    restored = client.get(case_url)
+    if not restored.is_success or restored.json() != snapshot:
+        failures.append("确认响应与可恢复的案例快照不一致")
+
+    result.update({
+        "status": outcome(verdict),
+        "title": verdict.get("title"),
+        "candidate_count": len(verdict.get("dishes", [])),
+        "roles": sorted(role_names(events)),
+        "used_item_ids": [row["id"] for row in verdict.get("used_items", [])],
+        "excluded_items": [
+            {"id": row["id"], "state": row["state"], "issue": (row.get("safety_issue") or {}).get("code")}
+            for row in snapshot["items"] if row["state"] != "usable"
+        ],
+        "issue_codes": [entry["code"] for entry in verdict.get("issues", []) if entry.get("code")],
+        "assert_failures": failures,
+    })
+    return result
+
+
+def compare_with_previous(current: list, previous: list) -> None:
+    if not previous:
+        return
+    previous_by_name = {entry["case"]: entry for entry in previous}
+    print("\n与上次同口径回归相比")
+    for entry in current:
+        prior = previous_by_name.get(entry["case"])
+        if not prior:
+            continue
+        old, new = prior.get("status"), entry.get("status")
+        old_latency, new_latency = prior.get("latency_s"), entry.get("latency_s")
+        if old_latency is None or new_latency is None:
+            continue
+        print(f"  {entry['case']}  {old} → {new}  {old_latency:.2f}s → {new_latency:.2f}s")
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="运行初赛项目的真实 AgentArts 接口回归")
+    parser.add_argument("--workflow-version", help="控制台中的工作流发布版本")
+    parser.add_argument("--model", help="该运行时实际使用的模型及版本")
+    parser.add_argument("--knowledge-version", help="该运行时实际挂载的知识库版本")
+    options = parser.parse_args()
     try:
-        planner = AgentArtsPlanner.from_env()
-    except AgentArtsError as exc:
-        print(f"[配置缺失] {exc}")
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+
+        app = create_app("agentarts")
+    except (ImportError, RuntimeError):
+        print("无法启动 AgentArts 模式。请检查依赖和 agentarts.env.ps1 配置。")
         return 1
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    previous = []
     history = sorted(RESULTS_DIR.glob("regress-*.json"))
-    previous = None
     if history:
         try:
-            previous = json.loads(history[-1].read_text(encoding="utf-8")).get("results")
+            report = json.loads(history[-1].read_text(encoding="utf-8"))
+            if isinstance(report, dict) and report.get("runner") == RUNNER:
+                previous = report.get("results", [])
         except (ValueError, OSError):
-            previous = None
+            pass
 
     results = []
-    for case in CASES:
-        print(f"运行：{case['name']}（约 30-60 秒）……")
-        r = run_case(planner, case)
-        print_result(r)
-        results.append(r)
+    with TestClient(app) as client:
+        for case in CASES:
+            print(f"运行 {case['name']}……", flush=True)
+            result = run_case(client, case)
+            results.append(result)
+            if result["error"]:
+                print(f"  失败  {result['error']}")
+            else:
+                verdict = "通过" if not result["assert_failures"] else "失败"
+                roles = "、".join(result["roles"]) or "无"
+                print(f"  {verdict}  {result['status']}  {result['latency_s']:.2f}s  角色 {roles}")
+                for failure in result["assert_failures"]:
+                    print(f"  - {failure}")
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    now = datetime.now().astimezone()
     payload = {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": now.isoformat(timespec="seconds"),
+        "runner": RUNNER,
+        "workflow_version": options.workflow_version,
+        "model": options.model,
+        "knowledge_version": options.knowledge_version,
         "results": results,
     }
-    out = RESULTS_DIR / f"regress-{stamp}.json"
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"\n结果已保存：{out}")
-
+    out = RESULTS_DIR / f"regress-{now:%Y%m%d-%H%M%S}.json"
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"\n结果已保存至 {out}")
     compare_with_previous(results, previous)
-
-    call_errors = [r for r in results if r["error"]]
-    assert_errors = [r for r in results if r["assert_failures"]]
-    if call_errors:
-        print(f"\n[失败] {len(call_errors)} 个用例调用失败")
-        return 2
-    if assert_errors:
-        print(f"\n[失败] {len(assert_errors)} 个用例业务断言未通过")
-        return 2
-    print("\n[通过] 全部用例调用成功且业务断言通过")
-    return 0
+    return 2 if any(entry["error"] or entry["assert_failures"] for entry in results) else 0
 
 
 if __name__ == "__main__":
