@@ -139,6 +139,8 @@ class AgentArtsPlanner:
             exp = _nonempty_str(it.get("expiry"), 32)
             if exp:
                 item["expiry"] = exp
+            if it.get("rice_storage") == "verified":
+                item["rice_storage"] = "verified"
             payload.append(item)
         return json.dumps({"items": payload}, ensure_ascii=False)
 
@@ -150,6 +152,8 @@ class AgentArtsPlanner:
             line = f"- id={it['id']} 名称={it['name']} 数量={it['qty']} 单位={it['unit']}"
             if it.get("expiry"):
                 line += f" 保质日期={it['expiry']}"
+            if it.get("rice_storage") == "verified":
+                line += " 熟饭保存情况=用户已核实符合安全保存条件"
             lines.append(line)
         return "\n".join(lines)
 
@@ -740,8 +744,8 @@ class AgentArtsPlanner:
             else "请人工补充食材后再试。"
         )
         events = [
-            {"type": "agent_speak", "round": 1, "agent": "主厨", "text": chef},
-            {"type": "agent_speak", "round": 2, "agent": "管家", "text": butler},
+            {"type": "agent_speak", "round": 1, "agent": "主厨", "text": chef, "source": "summary"},
+            {"type": "agent_speak", "round": 2, "agent": "管家", "text": butler, "source": "summary"},
         ]
         return verdict, events
 

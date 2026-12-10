@@ -13,11 +13,12 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -57,6 +58,7 @@ class ItemIn(BaseModel):
     unit: str = Field(min_length=1)
     state: str = "review"  # review / usable / discard
     expiry: Optional[str] = None
+    rice_storage: Literal["unknown", "verified", "unsafe"] = "unknown"
 
 
 class ConfirmIn(BaseModel):
@@ -83,7 +85,10 @@ class StepIn(BaseModel):
 SAMPLE_ITEMS = [
     {"id": "i1", "name": "鸡蛋", "qty": 3, "unit": "个", "state": "usable", "expiry": None},
     {"id": "i2", "name": "番茄", "qty": 2, "unit": "个", "state": "usable", "expiry": None},
-    {"id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None},
+    {
+        "id": "i3", "name": "隔夜米饭", "qty": 300, "unit": "克",
+        "state": "usable", "expiry": None, "rice_storage": "unknown",
+    },
     {"id": "i4", "name": "奶油", "qty": 200, "unit": "克", "state": "discard", "expiry": "2025-01-01"},
 ]
 
@@ -182,6 +187,9 @@ def _parse_iso_date(s):
         return None
 
 
+COOKED_RICE_NAME = re.compile(r"(?<!生)米饭|炒饭|饭团|(?:隔夜|剩|熟)的?饭")
+
+
 def normalize_items(payload: List[ItemIn]) -> List[dict]:
     today = _dt.date.today()
     seen = set()
@@ -210,10 +218,55 @@ def normalize_items(payload: List[ItemIn]) -> List[dict]:
                 raise HTTPException(status_code=400, detail=f"日期格式应为 YYYY-MM-DD: {it.expiry}")
             if d < today:
                 state = "discard"  # 过期自动标为弃用，保留人选
-        normalized.append(
-            {"id": iid, "name": name, "qty": it.qty, "unit": unit, "state": state, "expiry": it.expiry}
-        )
+        item: Dict[str, Any] = {
+            "id": iid, "name": name, "qty": it.qty, "unit": unit, "state": state, "expiry": it.expiry,
+        }
+        if COOKED_RICE_NAME.search(name):
+            item["rice_storage"] = it.rice_storage
+            if state == "usable" and it.rice_storage == "unknown":
+                item["state"] = "review"
+                item["safety_issue"] = {
+                    "code": "MISSING_SAFETY_FACT",
+                    "item_ref": iid,
+                    "message": "熟饭保存情况待核对，已从本次配菜中排除。",
+                }
+            elif state == "usable" and it.rice_storage == "unsafe":
+                item["state"] = "discard"
+                item["safety_issue"] = {
+                    "code": "FOOD_SAFETY_BLOCK",
+                    "item_ref": iid,
+                    "message": "确认熟饭保存条件不符合要求，本次已弃用。",
+                }
+        normalized.append(item)
     return normalized
+
+
+def add_rice_review_issues(verdict: dict, items: List[dict]) -> dict:
+    if verdict["status"] != "insufficient":
+        return verdict
+    issues = [
+        item["safety_issue"]
+        for item in items
+        if item["state"] == "review" and "safety_issue" in item
+    ]
+    if not issues:
+        return verdict
+    note = verdict.get("note") if verdict.get("needs_review") else None
+    return {
+        **verdict,
+        "title": "需要补充信息",
+        "needs_review": True,
+        "note": note or "请补充熟饭的保存情况，或添加其他可用食材后重新规划。",
+        "issues": [
+            {
+                "code": issue["code"],
+                "item_ids": [issue["item_ref"]],
+                "detail": issue["message"],
+                "rule_ids": ["SAFE-002"],
+            }
+            for issue in issues
+        ] + list(verdict.get("issues") or []),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -273,19 +326,24 @@ def pick_recipe(cooking_items: List[dict]):
 def build_verdict(items: List[dict]):
     """本地 demo 规划；返回 (verdict, events)。发言仅可观察事实。"""
     today = _dt.date.today()
-    expired_count = 0
+    discarded_count = 0
+    review_count = 0
     cooking: List[dict] = []
     for it in items:
         if it["state"] == "discard":
-            expired_count += 1
+            discarded_count += 1
+            continue
+        if it["state"] == "review":
+            review_count += 1
             continue
         d = _parse_iso_date(it.get("expiry")) if it.get("expiry") else None
         if d is not None and d < today:
-            expired_count += 1
+            discarded_count += 1
             continue
         cooking.append(it)
 
-    events = [_speak(1, "证物官", f"核对了 {len(items)} 项食材，弃用 {expired_count} 项。")]
+    review_note = f"，另有 {review_count} 项待核对" if review_count else ""
+    events = [_speak(1, "证物官", f"核对了 {len(items)} 项食材，弃用 {discarded_count} 项{review_note}。")]
 
     recipe = pick_recipe(cooking)
     if recipe is None:
@@ -352,6 +410,15 @@ def _agentarts_timeout() -> int:
         return 0
 
 
+def recipe_mentions_cooked_rice(recipe: dict) -> bool:
+    if COOKED_RICE_NAME.search(recipe["title"]):
+        return True
+    return any(
+        COOKED_RICE_NAME.search(step["title"]) or COOKED_RICE_NAME.search(step["detail"])
+        for step in recipe["steps"]
+    )
+
+
 def plan_with_agentarts(planner, items: List[dict]):
     """在锁外用固定 planner 调用云端工作流；返回 (verdict, events)。
 
@@ -359,15 +426,30 @@ def plan_with_agentarts(planner, items: List[dict]):
     AgentArtsError / TimeoutError，由调用方转为 502/504；不把本地假
     结果当云端成功。
     """
+    usable = [item for item in items if item["state"] == "usable"]
     try:
-        verdict, events = planner.plan(items)
+        verdict, events = planner.plan(usable)
     except TimeoutError:
         raise
     except Exception as e:
         if type(e).__name__ == "AgentArtsError":
             raise
         raise RuntimeError(f"云端规划调用失败: {e}") from e
-    # 会诊记录来自工作流主持人的结构化 events（适配器已校验字段）
+    if (
+        verdict["status"] == "ready"
+        and any("rice_storage" in item for item in items)
+        and not any("rice_storage" in item for item in usable)
+    ):
+        if recipe_mentions_cooked_rice(verdict):
+            raise AgentArtsError("agentarts: 推荐菜的做法涉及本次排除的熟饭")
+        if verdict.get("dishes"):
+            verdict = {
+                **verdict,
+                "dishes": [
+                    dish for dish in verdict["dishes"] if not recipe_mentions_cooked_rice(dish)
+                ],
+            }
+    # 只保留适配器校验过的会诊记录与标明来源的系统摘要。
     events = [ev for ev in events if ev.get("type") == "agent_speak"]
     return verdict, events
 
@@ -469,6 +551,7 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
                     raise HTTPException(status_code=502, detail="云端规划暂不可用，可稍后重试")
             else:
                 verdict, events = build_verdict(normalized)
+            verdict = add_rice_review_issues(verdict, normalized)
 
             # 一次提交：items/status/verdict/events/SSE；成功前保持占用，云端失败时不落库
             with STORE.lock:
@@ -530,6 +613,7 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
                     raise HTTPException(status_code=502, detail="云端重算暂不可用，原结果已保留")
             else:
                 verdict, events = build_verdict(normalized)
+            verdict = add_rice_review_issues(verdict, normalized)
 
             with STORE.lock:
                 case = STORE.cases.get(cid)
@@ -570,7 +654,8 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
             case = STORE.cases.get(cid)
             if case is None:
                 raise HTTPException(status_code=404, detail="案例不存在")
-            if case["verdict"] is None:
+            verdict = case["verdict"]
+            if verdict is None:
                 raise HTTPException(status_code=409, detail="尚未确认，无事件")
             pending = list(STORE.sse_queues.get(cid) or [])
 
@@ -578,8 +663,7 @@ def create_app(provider: str = MEAL_PLAN_PROVIDER) -> FastAPI:
             for ev in pending:
                 ev_type = ev.get("type", "agent_speak")
                 yield f"event: {ev_type}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-            v = case["verdict"]
-            yield f"event: verdict\ndata: {json.dumps(v, ensure_ascii=False)}\n\n"
+            yield f"event: verdict\ndata: {json.dumps(verdict, ensure_ascii=False)}\n\n"
             yield "event: close\ndata: {}\n\n"
 
         return StreamingResponse(

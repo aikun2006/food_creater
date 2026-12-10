@@ -21,6 +21,7 @@ FULL = [
     {"id": "i2", "name": "番茄", "qty": 2, "unit": "个", "state": "usable", "expiry": None},
 ]
 SALT_ONLY = [{"id": "s1", "name": "盐", "qty": 1, "unit": "克", "state": "usable", "expiry": None}]
+LEFTOVER_RICE = {"id": "r1", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable", "expiry": None}
 
 
 class DemoApiTests(unittest.TestCase):
@@ -164,6 +165,78 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(r.json()["items"][0]["state"], "discard")
         # 全部弃用 → 不足
         self.assertEqual(r.json()["verdict"]["status"], "insufficient")
+
+    def test_sample_excludes_unverified_rice_but_keeps_main_plan(self):
+        c = self.new_case()
+        r = self.confirm(c["id"], c["items"])
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        rice = next(item for item in body["items"] if item["id"] == "i3")
+        self.assertEqual(rice["state"], "review")
+        self.assertEqual(rice["rice_storage"], "unknown")
+        self.assertEqual(rice["safety_issue"]["code"], "MISSING_SAFETY_FACT")
+        self.assertEqual(rice["safety_issue"]["item_ref"], "i3")
+        self.assertTrue(rice["safety_issue"]["message"])
+        self.assertEqual(body["verdict"]["title"], "番茄炒蛋")
+        self.assertNotIn("i3", [item["id"] for item in body["verdict"]["used_items"]])
+        snap = self.client.get(f"/cases/{c['id']}").json()
+        self.assertEqual(snap["items"], body["items"])
+
+    def test_unverified_rice_needs_review_then_verified_rice_can_replan(self):
+        c = self.new_case()
+        items = [FULL[0], LEFTOVER_RICE]
+        r = self.confirm(c["id"], items)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "insufficient")
+        self.assertTrue(body["verdict"]["needs_review"])
+        self.assertEqual(body["verdict"]["issues"][0]["code"], "MISSING_SAFETY_FACT")
+        self.assertEqual(body["verdict"]["issues"][0]["item_ids"], ["r1"])
+        self.assertEqual(body["verdict"]["used_items"], [])
+        self.assertEqual(body["verdict"]["steps"], [])
+
+        confirmed = dict(LEFTOVER_RICE, rice_storage="verified")
+        r = self.reconfirm(c["id"], [FULL[0], confirmed], base_version=body["version"])
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "planned")
+        self.assertEqual(body["verdict"]["title"], "酱油蛋炒饭")
+        self.assertIn("r1", [item["id"] for item in body["verdict"]["used_items"]])
+        self.assertNotIn("safety_issue", body["items"][1])
+
+    def test_known_unsafe_rice_is_discarded(self):
+        c = self.new_case()
+        r = self.confirm(c["id"], [FULL[0], dict(LEFTOVER_RICE, rice_storage="unsafe")])
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        rice = body["items"][1]
+        self.assertEqual(rice["state"], "discard")
+        self.assertEqual(rice["safety_issue"]["code"], "FOOD_SAFETY_BLOCK")
+        self.assertEqual(body["verdict"]["status"], "insufficient")
+        self.assertNotIn("needs_review", body["verdict"])
+
+    def test_raw_rice_is_unchanged(self):
+        for name in ("大米", "生米", "生米饭"):
+            with self.subTest(name=name):
+                c = self.new_case()
+                r = self.confirm(c["id"], [dict(LEFTOVER_RICE, name=name)])
+                self.assertEqual(r.status_code, 200)
+                item = r.json()["items"][0]
+                self.assertEqual(item["state"], "usable")
+                self.assertNotIn("safety_issue", item)
+
+    def test_rice_gate_respects_discard_and_expiration(self):
+        past = (date.today() - timedelta(days=1)).isoformat()
+        items = [
+            dict(LEFTOVER_RICE, state="discard"),
+            dict(LEFTOVER_RICE, id="r2", rice_storage="verified", expiry=past),
+        ]
+        c = self.new_case()
+        r = self.confirm(c["id"], items)
+        self.assertEqual(r.status_code, 200)
+        for item in r.json()["items"]:
+            self.assertEqual(item["state"], "discard")
+            self.assertNotIn("safety_issue", item)
 
     def test_confirm_twice_returns_409(self):
         c = self.new_case()
@@ -391,17 +464,98 @@ class AgentArtsApiTests(unittest.TestCase):
 
     def test_needs_review_maps_to_insufficient_with_issues(self):
         c = self.new_case()
+        upstream_verdict = _agentarts_verdict("insufficient", needs_review=True)
         with mock.patch(
             "app.main.plan_with_agentarts",
-            return_value=(_agentarts_verdict("insufficient", needs_review=True), _events()),
+            return_value=(upstream_verdict, _events()),
         ):
-            r = self.confirm(c["id"], FULL)
+            r = self.confirm(c["id"], FULL + [LEFTOVER_RICE])
         self.assertEqual(r.status_code, 200)
         v = r.json()["verdict"]
         self.assertEqual(v["status"], "insufficient")
         self.assertTrue(v["needs_review"])
-        self.assertEqual(v["issues"][0]["code"], "MISSING_SAFETY_FACT")
-        self.assertEqual(v["issues"][0]["item_ids"], ["i1"])
+        self.assertEqual(v["note"], upstream_verdict["note"])
+        self.assertEqual(v["issues"][0]["item_ids"], ["r1"])
+        self.assertEqual(v["issues"][0]["rule_ids"], ["SAFE-002"])
+        self.assertEqual(v["issues"][1], upstream_verdict["issues"][0])
+
+    def test_rice_exclusions_do_not_reach_agentarts_inputs(self):
+        c = self.new_case()
+        unsafe = dict(LEFTOVER_RICE, id="r2", name="昨天的炒饭", rice_storage="unsafe")
+        result = _agentarts_verdict()
+        result["audit"] = {"status": "pass"}
+        with mock.patch("app.agentarts.AgentArtsPlanner._post", return_value=result) as post:
+            r = self.confirm(c["id"], FULL + [LEFTOVER_RICE, unsafe])
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["verdict"]["status"], "ready")
+        self.assertEqual([item["state"] for item in r.json()["items"][-2:]], ["review", "discard"])
+        post.assert_called_once()
+        case_json, query_text = post.call_args.args
+        self.assertEqual([item["id"] for item in json.loads(case_json)["items"]], ["i1", "i2"])
+        self.assertNotIn("米饭", query_text)
+        self.assertNotIn("炒饭", query_text)
+
+    def test_unverified_rice_alone_requests_review_without_agentarts_call(self):
+        c = self.new_case()
+        with mock.patch("app.agentarts.AgentArtsPlanner._post") as post:
+            r = self.confirm(c["id"], [LEFTOVER_RICE])
+
+        post.assert_not_called()
+        self.assertEqual(r.status_code, 200)
+        verdict = r.json()["verdict"]
+        self.assertTrue(verdict["needs_review"])
+        self.assertEqual(verdict["issues"][0]["item_ids"], ["r1"])
+
+    def test_reconfirm_rejects_recommended_rice_and_preserves_snapshot(self):
+        c = self.new_case()
+        result = _agentarts_verdict()
+        result["audit"] = {"status": "pass"}
+        with mock.patch("app.agentarts.AgentArtsPlanner._post", return_value=result):
+            planned = self.confirm(c["id"], FULL).json()
+
+        cases = [
+            {"title": "蛋炒饭"},
+            {"steps": [{"title": "加入米饭", "detail": "翻炒。", "minutes": 2}]},
+            {"steps": [{"title": "翻炒", "detail": "倒入剩饭再翻炒。", "minutes": 2}]},
+        ]
+        for unsafe_fields in cases:
+            with self.subTest(unsafe_fields=unsafe_fields):
+                unsafe = {**result, **unsafe_fields}
+                with mock.patch("app.agentarts.AgentArtsPlanner._post", return_value=unsafe):
+                    r = self.client.post(
+                        f"/cases/{c['id']}/reconfirm",
+                        json={"items": FULL + [LEFTOVER_RICE], "base_version": planned["version"]},
+                    )
+                self.assertEqual(r.status_code, 502)
+                self.assertEqual(self.client.get(f"/cases/{c['id']}").json(), planned)
+
+    def test_rice_dishes_are_filtered_without_scanning_explanations(self):
+        c = self.new_case()
+        proposal = _agentarts_verdict()
+        proposal["note"] = "本次排除了隔夜米饭。"
+        result = {
+            "proposal": proposal,
+            "audit": {"status": "pass"},
+            "dishes": [
+                dict(proposal, title="葱花蛋"),
+                dict(proposal, title="番茄饭团"),
+                dict(proposal, title="鸡蛋卷", steps=[{
+                    "title": "装盘", "detail": "淋酱后拌入熟米饭。", "minutes": 1,
+                }]),
+            ],
+            "events": [{"agent": "管家", "round": 2, "text": "隔夜米饭已排除。"}],
+            "risks": [{"risk": "隔夜米饭", "remedy": "本次弃用。"}],
+        }
+        with mock.patch("app.agentarts.AgentArtsPlanner._post", return_value=result):
+            r = self.confirm(c["id"], FULL + [LEFTOVER_RICE])
+
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual([dish["title"] for dish in body["verdict"]["dishes"]], ["葱花蛋"])
+        self.assertEqual(body["verdict"]["note"], proposal["note"])
+        self.assertEqual(body["verdict"]["risks"], result["risks"])
+        self.assertEqual(body["events"][0]["text"], result["events"][0]["text"])
 
     def test_upstream_error_maps_502_and_case_stays_retryable(self):
         from app.agentarts import AgentArtsError

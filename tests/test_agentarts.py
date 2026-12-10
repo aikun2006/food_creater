@@ -144,6 +144,15 @@ class RequestTests(unittest.TestCase):
         for it in case_json["items"]:
             self.assertEqual(set(it), {"id", "name", "qty", "unit"})
 
+    def test_verified_rice_context_is_sent_to_the_workflow(self):
+        rice = {"id": "rice", "name": "隔夜米饭", "qty": 300, "unit": "克", "state": "usable",
+                "rice_storage": "verified"}
+        with mock.patch.object(AgentArtsPlanner, "_post", return_value=GOOD_BIZ) as post:
+            make_planner().plan([*USABLE, rice])
+        case_json, query = post.call_args.args
+        self.assertEqual(json.loads(case_json)["items"][-1]["rice_storage"], "verified")
+        self.assertIn("熟饭保存情况=用户已核实符合安全保存条件", query)
+
     def test_custom_auth_header(self):
         captured = {}
 
@@ -166,6 +175,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual([e["agent"] for e in events], ["主厨", "管家"])
         for e in events:
             self.assertEqual(e["type"], "agent_speak")
+            self.assertEqual(e["source"], "summary")
             self.assertLess(len(e["text"]), 80)
 
     def test_wrapped_result_json(self):
