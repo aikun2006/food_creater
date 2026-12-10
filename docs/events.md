@@ -1,14 +1,13 @@
 # 事件流协议（SSE）
 
-> R1 交付物。前端只解析本协议字段，不解析自然语言。
-> 实现位置：后端 `app/main.py` 的 `/cases/{cid}/events`，前端 `frontend/src/api.js` 的 `openEventStream`。
+网页从建案、确认、重算和查询响应的案例快照读取当前状态。确认和重算的快照包含 `events` 与 `verdict`。后端保留 `/cases/{cid}/events`，供使用 SSE 的客户端回放已保存的会诊记录。
 
 ## 传输
 
 - 端点：`GET /cases/{cid}/events`，`text/event-stream`
 - 每条事件格式：`event: <type>\ndata: <JSON>\n\n`
-- 服务端在 `verdict` 后发 `close` 并结束流；前端收到 `verdict` 即关连接
-- 重连/恢复场景（`?case=<id>`）服务端会**重放全量发言**，前端按事件标识去重（`id` 优先，`round+agent` 兜底）
+- 服务端回放当前裁决的全量发言，在 `verdict` 后发 `close` 并结束流。
+- 网页使用 `?case=<id>` 查询最近一次完整快照。已保存的清单、发言、裁决和步骤进度可刷新恢复。
 
 ## 事件类型
 
@@ -28,6 +27,7 @@
 | `round` | int | 会诊轮次，从 1 起；前端按轮次分组渲染 |
 | `agent` | string | 角色名：`证物官` `主厨` `军师` `管家` `红队` `主持人`。demo 模式为本地规则发言；agentarts 模式来自五角色工作流主持人输出的 `events` 数组 |
 | `text` | string | 发言内容；只可观察事实，不含自由发挥 |
+| `source` | string，可选 | `summary` 表示工作流未返回角色记录时生成的系统摘要 |
 
 ### 2. `verdict` — 剧本（流结束标志）
 
@@ -52,7 +52,7 @@
 
 ### 3. `close` — 流终止
 
-`data: {}`，前端可据此置 `streamState: done`。
+`data: {}`，表示本次回放结束。
 
 ## 预留（未实现，按开发方案第 7 节）
 
@@ -71,6 +71,8 @@ POST /cases/{cid}/reconfirm          同案重算：已确认案例补录/修订
 POST /cases/{cid}/steps/{n}          勾选第 n 步完成（只记 done，不撤销）
 GET  /health                         健康检查，返回当前 provider 模式与 evidence 状态
 ```
+
+确认和重算均可传入熟饭食材的 `rice_storage`。`unknown`（默认）表示保存情况待核对，`verified` 表示用户已核实保存条件，`unsafe` 表示用户确认保存不当。对于申请可用的熟饭，后端会把待核对和保存不当的条目排除，并在食材行返回 `safety_issue`，包含 `code`、`item_ref` 和 `message`。可用库存仍能成案时保留对排除原因的说明。需补充事实时，裁决返回 `needs_review: true` 和 `issues`。
 
 ### 同案重算（reconfirm）
 

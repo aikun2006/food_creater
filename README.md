@@ -1,6 +1,8 @@
 # 料理劫案现场 · AI 侦探会诊
 
-照片在本机预览，食材由人填写并确认。默认用本地规则生成做饭计划。真实的主厨和管家接入按 [项目交接说明](项目交接.md) 继续。
+照片在本机预览，食材由人填写并确认。默认用本地规则生成做饭计划，云端模式由 AgentArts 上的五角色工作流完成会诊。
+
+参加第十一届华为 ICT 大赛中国创新赛赛题二，可从 [初赛提交与演示](docs/初赛提交与演示.md) 查看官方模板、填表草稿和云端录制流程。
 
 ## 本机运行（Windows）
 
@@ -28,8 +30,10 @@ $env:MEAL_PLAN_PROVIDER = "demo"
 powershell -ExecutionPolicy Bypass -File scripts\run-demo.ps1
 
 # 云端会诊模式（真实五角色工作流）
-# 先复制模板并填好调用地址与 API Key（agentarts.env.ps1 已被 .gitignore 排除）
-Copy-Item agentarts.env.example.ps1 agentarts.env.ps1
+# 首次配置时复制模板。启动前填好调用地址与 API Key。
+if (-not (Test-Path agentarts.env.ps1)) {
+    Copy-Item agentarts.env.example.ps1 agentarts.env.ps1
+}
 powershell -ExecutionPolicy Bypass -File scripts\run-agentarts.ps1
 ```
 
